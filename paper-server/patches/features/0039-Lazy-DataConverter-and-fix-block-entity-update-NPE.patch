@@ -1,0 +1,98 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: pandatestus <hendrikrinas14@gmail.com>
+Date: Wed, 9 Dec 2026 14:03:34 +0100
+Subject: [PATCH] Lazy DataConverter and fix block entity update NPE
+
+
+diff --git a/ca/spottedleaf/dataconverter/minecraft/MCDataConverter.java b/ca/spottedleaf/dataconverter/minecraft/MCDataConverter.java
+index 515f6691c72ffa82ac8b92646768be7a17931efb..8d8ed3f353162ad8c553ec7712f8f3b694254405 100644
+--- a/ca/spottedleaf/dataconverter/minecraft/MCDataConverter.java
++++ b/ca/spottedleaf/dataconverter/minecraft/MCDataConverter.java
+@@ -49,6 +49,13 @@ public final class MCDataConverter {
+     }
+ 
+     public static <T, R> R convertWithSubVersion(final DataType<T, R> type, final T data, final long fromVersion, final long toVersion) {
++        // Halcyon start - lazy DataConverter
++        // Daten sind schon aktuell (oder neuer): kein Konverter greift, also gar nicht erst registrieren
++        if (fromVersion >= toVersion) {
++            return (R)data;
++        }
++        ca.spottedleaf.dataconverter.minecraft.datatypes.MCTypeRegistry.ensureRegistered();
++        // Halcyon end - lazy DataConverter
+         Object ret = data;
+ 
+         long currentVersion = fromVersion;
+diff --git a/ca/spottedleaf/dataconverter/minecraft/datatypes/MCTypeRegistry.java b/ca/spottedleaf/dataconverter/minecraft/datatypes/MCTypeRegistry.java
+index b641738d1c5461fdf480a2f35787ace0114c1d52..540b79b06877ba9d1edcb265e620113191de08bb 100644
+--- a/ca/spottedleaf/dataconverter/minecraft/datatypes/MCTypeRegistry.java
++++ b/ca/spottedleaf/dataconverter/minecraft/datatypes/MCTypeRegistry.java
+@@ -59,24 +59,39 @@ public final class MCTypeRegistry {
+ 
+     public static final DynamicDataType DATACONVERTER_CUSTOM_TYPE_COMMAND = new DynamicDataType("DC_Custom/Command");
+ 
+-    static {
+-        LOGGER.info("Initialising converters for DataConverter...");
++    // Halcyon start - lazy DataConverter
++    // Die Konverter werden erst registriert, wenn wirklich alte Daten konvertiert werden müssen.
++    // Bei Welten und Spielerdaten in der aktuellen Version passiert das nie, das spart Zeit beim Start.
++    private static volatile boolean registered;
+ 
+-        final long start = System.nanoTime();
+-        try {
+-            registerAll();
+-        } catch (final Throwable thr) {
+-            LOGGER.error(LogUtils.FATAL_MARKER, "Failed to register data converters", thr);
+-            throw new RuntimeException(thr);
++    public static void ensureRegistered() {
++        if (registered) {
++            return;
+         }
+-        final long end = System.nanoTime();
++        synchronized (MCTypeRegistry.class) {
++            if (registered) {
++                return;
++            }
++            LOGGER.info("Initialising converters for DataConverter...");
+ 
+-        final DecimalFormat oneDecimalFormat = new DecimalFormat("#,##0.0");
++            final long start = System.nanoTime();
++            try {
++                registerAll();
++            } catch (final Throwable thr) {
++                LOGGER.error(LogUtils.FATAL_MARKER, "Failed to register data converters", thr);
++                throw new RuntimeException(thr);
++            }
++            final long end = System.nanoTime();
+ 
+-        LOGGER.info("Finished initialising converters for DataConverter in " + oneDecimalFormat.format((double)(end - start) / 1.0E6) + "ms");
++            final DecimalFormat oneDecimalFormat = new DecimalFormat("#,##0.0");
++
++            LOGGER.info("Finished initialising converters for DataConverter in " + oneDecimalFormat.format((double)(end - start) / 1.0E6) + "ms");
++            registered = true;
++        }
+     }
+ 
+     public static void init() {}
++    // Halcyon end - lazy DataConverter
+ 
+     private static void registerAll() {
+         // General notes:
+diff --git a/net/minecraft/server/network/ServerGamePacketListenerImpl.java b/net/minecraft/server/network/ServerGamePacketListenerImpl.java
+index feb0fbd9c276331490a85dd3fe7a48b7094bc346..c7da448a5886edd3bd28aec6456281914d6d7749 100644
+--- a/net/minecraft/server/network/ServerGamePacketListenerImpl.java
++++ b/net/minecraft/server/network/ServerGamePacketListenerImpl.java
+@@ -1989,9 +1989,12 @@ public class ServerGamePacketListenerImpl
+ 
+                         this.player.gameMode.capturedBlockEntity = false;
+                         BlockEntity blockEntity = this.player.level().getBlockEntity(pos);
+-                        if (blockEntity != null) {
+-                            this.player.connection.send(blockEntity.getUpdatePacket());
++                        // Halcyon start - fix NPE: not every block entity has an update packet
++                        net.minecraft.network.protocol.Packet<?> updatePacket = blockEntity != null ? blockEntity.getUpdatePacket() : null;
++                        if (updatePacket != null) {
++                            this.player.connection.send(updatePacket);
+                         }
++                        // Halcyon end - fix NPE
+                     }
+                     // Paper end - Send block entities after destroy prediction
+                     if (io.papermc.paper.configuration.GlobalConfiguration.get().unsupportedSettings.updateEquipmentOnPlayerActions) this.player.detectEquipmentUpdates(); // Paper - Force update attributes.
