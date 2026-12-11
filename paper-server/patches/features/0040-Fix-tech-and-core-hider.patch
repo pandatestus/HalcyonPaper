@@ -1,0 +1,269 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: pandatestus <hendrikrinas14@gmail.com>
+Date: Fri, 11 Dec 2026 17:05:46 +0100
+Subject: [PATCH] Fix tech and core hider
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/net/minecraft/network/protocol/game/ClientboundLevelChunkPacketData.java b/net/minecraft/network/protocol/game/ClientboundLevelChunkPacketData.java
+index 844b941586df4b8f47f57b044e73e12dfb21eb00..eca3b429d0456c36d9be786d6cca7ae1b92292e1 100644
+--- a/net/minecraft/network/protocol/game/ClientboundLevelChunkPacketData.java
++++ b/net/minecraft/network/protocol/game/ClientboundLevelChunkPacketData.java
+@@ -62,6 +62,11 @@ public class ClientboundLevelChunkPacketData {
+         int totalTileEntities = 0; // Paper - Handle oversized block entities in chunks
+ 
+         for (Entry<BlockPos, BlockEntity> entry : levelChunk.getBlockEntities().entrySet()) {
++            if (player != null) {
++                BlockPos pos = entry.getKey();
++                if (net.minecraft.server.MinecraftServer.getServer().server.getCoreHider().shouldHideCore(pos, player.getUUID())
++                    || org.bukkit.craftbukkit.BlockHider.shouldHide(player.getBukkitEntity(), org.bukkit.craftbukkit.BlockHider.getMaterial(entry.getValue().getBlockState()), pos)) continue;
++            }
+             // Paper start - Handle oversized block entities in chunks
+             if (++totalTileEntities > BLOCK_ENTITY_LIMIT) {
+                 net.minecraft.network.protocol.Packet<ClientGamePacketListener> packet = entry.getValue().getUpdatePacket();
+diff --git a/net/minecraft/network/protocol/game/ClientboundLevelChunkWithLightPacket.java b/net/minecraft/network/protocol/game/ClientboundLevelChunkWithLightPacket.java
+index 538ae0956719f5114cf5ce73de28fcee758029a4..99f570ab1301896af5f30b21ced3c0bf5033b6d4 100644
+--- a/net/minecraft/network/protocol/game/ClientboundLevelChunkWithLightPacket.java
++++ b/net/minecraft/network/protocol/game/ClientboundLevelChunkWithLightPacket.java
+@@ -123,6 +123,10 @@ public class ClientboundLevelChunkWithLightPacket implements Packet<ClientGamePa
+         return this.chunkData;
+     }
+ 
++    public ClientboundLightUpdatePacketData getLightData() {
++        return this.lightData;
++    }
++
+     // Paper start - Handle oversized block entities in chunks
+     @Override
+     public java.util.List<Packet<?>> getExtraPackets() {
+diff --git a/net/minecraft/server/commands/TickCommand.java b/net/minecraft/server/commands/TickCommand.java
+index 126685fb266692082b432ed297a499149e921dfb..4009bcf733909a27ab2482180fd5c1b39d5b87cc 100644
+--- a/net/minecraft/server/commands/TickCommand.java
++++ b/net/minecraft/server/commands/TickCommand.java
+@@ -14,7 +14,7 @@ import net.minecraft.server.ServerTickRateManager;
+ import net.minecraft.util.TimeUtil;
+ 
+ public class TickCommand {
+-    private static final float MAX_TICKRATE = 10000.0F;
++    private static final float MAX_TICKRATE = 100001.0F;
+     private static final String DEFAULT_TICKRATE = String.valueOf(20);
+ 
+     public static void register(CommandDispatcher<CommandSourceStack> dispatcher) {
+@@ -25,7 +25,7 @@ public class TickCommand {
+                 .then(
+                     Commands.literal("rate")
+                         .then(
+-                            Commands.argument("rate", FloatArgumentType.floatArg(1.0F, 10000.0F))
++                            Commands.argument("rate", FloatArgumentType.floatArg(1.0F, 100001.0F))
+                                 .suggests(
+                                     (commandContext, suggestionsBuilder) -> SharedSuggestionProvider.suggest(new String[]{DEFAULT_TICKRATE}, suggestionsBuilder)
+                                 )
+diff --git a/net/minecraft/server/level/ChunkMap.java b/net/minecraft/server/level/ChunkMap.java
+index e3220e9f221541b86fb3701d31c09f3eb9540b5c..7f03b5479e6781b7c1c6abc4f4efcde2199889b3 100644
+--- a/net/minecraft/server/level/ChunkMap.java
++++ b/net/minecraft/server/level/ChunkMap.java
+@@ -1291,6 +1291,9 @@ public class ChunkMap extends ChunkStorage implements ChunkHolder.PlayerProvider
+                     flag = false;
+                 }
+                 // CraftBukkit end
++                if (flag && ChunkMap.this.level.getCraftServer().getCoreHider().shouldHideEntity(this.entity, player)) {
++                    flag = false;
++                }
+                 if (flag) {
+                     if (this.seenBy.add(player.connection)) {
+                         // Paper start - entity tracking events
+diff --git a/net/minecraft/server/level/ServerLevel.java b/net/minecraft/server/level/ServerLevel.java
+index 1bc825daf88b973be9cc6f34f6a1996b12433de1..a118b5ac747b38708b908c5c78596aa81f19a20c 100644
+--- a/net/minecraft/server/level/ServerLevel.java
++++ b/net/minecraft/server/level/ServerLevel.java
+@@ -815,9 +815,6 @@ public class ServerLevel extends Level implements ServerEntityGetter, WorldGenLe
+         }
+ 
+         tickCounter++;
+-        org.bukkit.craftbukkit.CraftCoreHider coreHider = (org.bukkit.craftbukkit.CraftCoreHider) org.bukkit.Bukkit.getCoreHider();
+-        coreHider.tick();
+-
+         profilerFiller.push("entityManagement");
+         // Paper - rewrite chunk system
+         profilerFiller.pop();
+diff --git a/net/minecraft/server/network/ServerCommonPacketListenerImpl.java b/net/minecraft/server/network/ServerCommonPacketListenerImpl.java
+index e1b4d4f3b69fe9add502fa176a873187cd372693..ac7a2ce3db4b7e3b81dd28cd2163cfe982129c4d 100644
+--- a/net/minecraft/server/network/ServerCommonPacketListenerImpl.java
++++ b/net/minecraft/server/network/ServerCommonPacketListenerImpl.java
+@@ -310,6 +310,8 @@ public abstract class ServerCommonPacketListenerImpl implements net.minecraft.ne
+                 if (org.bukkit.craftbukkit.BlockHider.shouldHide(player, material, blockUpdatePacket.getPos()) || hullHide) {
+                     if(coreHider.shouldHideSign(serverPlayer, blockUpdatePacket.getPos())) {
+                         packet = new net.minecraft.network.protocol.game.ClientboundBlockUpdatePacket(blockUpdatePacket.getPos(), org.bukkit.craftbukkit.BlockHider.getState(player));
++                    } else {
++                        packet = new net.minecraft.network.protocol.game.ClientboundBlockUpdatePacket(blockUpdatePacket.getPos(), org.bukkit.craftbukkit.BlockHider.OAK_WALL_SIGN);
+                     }
+                 }
+ 
+@@ -360,7 +362,7 @@ public abstract class ServerCommonPacketListenerImpl implements net.minecraft.ne
+             case net.minecraft.network.protocol.game.ClientboundBlockEventPacket blockEventPacket -> {
+                 boolean hullHide = coreHider.shouldHideCore(blockEventPacket.getPos(), player.getUniqueId());
+ 
+-                if (org.bukkit.craftbukkit.BlockHider.shouldHide(player, blockEventPacket.getBlock().defaultBlockState().getBukkitMaterial(), blockEventPacket.getPos()) || player.hasXray() || hullHide) {
++                if (org.bukkit.craftbukkit.BlockHider.shouldHide(player, blockEventPacket.getBlock().defaultBlockState().getBukkitMaterial(), blockEventPacket.getPos()) || hullHide) {
+                     if (coreHider.shouldHideSign(serverPlayer, blockEventPacket.getPos())) {
+                         packet = new net.minecraft.network.protocol.game.ClientboundBlockUpdatePacket(blockEventPacket.getPos(), org.bukkit.craftbukkit.BlockHider.getState(player));
+                     }
+@@ -377,35 +379,50 @@ public abstract class ServerCommonPacketListenerImpl implements net.minecraft.ne
+                 }
+             }
+             case net.minecraft.network.protocol.game.ClientboundSoundPacket soundPacket -> {
+-                boolean hullHide = coreHider.shouldHideCore(new net.minecraft.core.BlockPos((int) soundPacket.getX(), (int) soundPacket.getY(), (int) soundPacket.getZ()), player.getUniqueId());
++                boolean hullHide = coreHider.shouldHideCore(net.minecraft.core.BlockPos.containing(soundPacket.getX(), soundPacket.getY(), soundPacket.getZ()), player.getUniqueId());
+ 
+                 if (hullHide) return;
+             }
+ 
+-            case net.minecraft.network.protocol.game.ClientboundAddEntityPacket addEntityPacket -> {
+-                boolean hullHide = coreHider.shouldHideCore(new net.minecraft.core.BlockPos((int) addEntityPacket.getX(), (int) addEntityPacket.getY(), (int) addEntityPacket.getZ()), player.getUniqueId());
+-
+-                if (hullHide && player.getUniqueId() != addEntityPacket.getUUID()) return;
+-            }
+-
+             case net.minecraft.network.protocol.game.ClientboundExplodePacket explodePacket -> {
+-                boolean hullHide = coreHider.shouldHideCore(new net.minecraft.core.BlockPos((int) explodePacket.center().x, (int) explodePacket.center().y, (int) explodePacket.center().z), player.getUniqueId());
++                boolean hullHide = coreHider.shouldHideCore(net.minecraft.core.BlockPos.containing(explodePacket.center()), player.getUniqueId());
+ 
+-                if (hullHide) return;
++                if (hullHide) {
++                    if (explodePacket.playerKnockback().isEmpty()) return;
++                    // keep the knockback, move sound and particles out of reach
++                    packet = new net.minecraft.network.protocol.game.ClientboundExplodePacket(new net.minecraft.world.phys.Vec3(0, -10000, 0), explodePacket.playerKnockback(), explodePacket.explosionParticle(), explodePacket.explosionSound());
++                }
+             }
+ 
+             case net.minecraft.network.protocol.game.ClientboundLevelParticlesPacket particlesPacket -> {
+-                boolean hullHide = coreHider.shouldHideCore(new net.minecraft.core.BlockPos((int) particlesPacket.getX(), (int) particlesPacket.getY(), (int) particlesPacket.getZ()), player.getUniqueId());
++                boolean hullHide = coreHider.shouldHideCore(net.minecraft.core.BlockPos.containing(particlesPacket.getX(), particlesPacket.getY(), particlesPacket.getZ()), player.getUniqueId());
+ 
+                 if (hullHide) return;
+             }
+ 
+             case net.minecraft.network.protocol.game.ClientboundBlockEntityDataPacket blockEntityDataPacket -> {
++                net.minecraft.core.BlockPos pos = blockEntityDataPacket.getPos();
++                net.minecraft.world.level.block.state.BlockState state = serverPlayer.level().getBlockStateIfLoaded(pos);
++                if (coreHider.shouldHideCore(pos, player.getUniqueId())
++                    || state != null && org.bukkit.craftbukkit.BlockHider.shouldHide(player, org.bukkit.craftbukkit.BlockHider.getMaterial(state), pos)) return;
++
+                 if (org.bukkit.craftbukkit.SignHider.isSign(serverPlayer.level(), blockEntityDataPacket.getPos())
+                     && org.bukkit.craftbukkit.BlockHider.shouldHide(player, org.bukkit.Material.TNT, blockEntityDataPacket.getPos())) {
+                     packet = org.bukkit.craftbukkit.SignHider.editText(serverPlayer, blockEntityDataPacket.getPos(), serverPlayer.level());
+                 }
+             }
++            case net.minecraft.network.protocol.game.ClientboundLevelEventPacket levelEvent -> {
++                if (!levelEvent.isGlobalEvent() && coreHider.shouldHideCore(levelEvent.getPos(), player.getUniqueId())) return;
++                if (levelEvent.getType() == net.minecraft.world.level.block.LevelEvent.PARTICLES_DESTROY_BLOCK
++                    && org.bukkit.craftbukkit.BlockHider.shouldHide(player, org.bukkit.craftbukkit.BlockHider.getMaterial(net.minecraft.world.level.block.Block.stateById(levelEvent.getData())), levelEvent.getPos())) return;
++            }
++            case net.minecraft.network.protocol.game.ClientboundBlockDestructionPacket destruction -> {
++                if (coreHider.shouldHideCore(destruction.getPos(), player.getUniqueId())) return;
++            }
++            case net.minecraft.network.protocol.game.ClientboundSoundEntityPacket soundEntity -> {
++                net.minecraft.world.entity.Entity entity = serverPlayer.level().getEntity(soundEntity.getId());
++                if (entity != null && coreHider.shouldHideEntity(entity, serverPlayer)) return;
++            }
+             default -> {
+             }
+         }
+diff --git a/net/minecraft/world/inventory/BrewingStandMenu.java b/net/minecraft/world/inventory/BrewingStandMenu.java
+index e14cd81a127a587a0a1abc4a06b1fe77f1ab3e0e..99f49d1cd83b36b4d9a982cdd18f0161f6c0a913 100644
+--- a/net/minecraft/world/inventory/BrewingStandMenu.java
++++ b/net/minecraft/world/inventory/BrewingStandMenu.java
+@@ -48,9 +48,14 @@ public class BrewingStandMenu extends AbstractContainerMenu {
+         checkContainerDataCount(brewingStandData, 3); // Paper - Add recipeBrewTime
+         this.brewingStand = brewingStandContainer;
+         this.brewingStandData = brewingStandData;
+-        // Paper start - custom potion mixes
+-        // Paper end - custom potion mixes
+-        this.addSlot(new BrewingStandMenu.FuelSlot(brewingStandContainer, 4, 17, 17));
++        // Halcyon start - brewing is disabled, but the slot layout MUST stay vanilla:
++        // the client always expects 5 brewing slots (0-2 bottles, 3 ingredient, 4 fuel) before the player inventory
++        this.addSlot(lockedSlot(brewingStandContainer, 0, 56, 51));
++        this.addSlot(lockedSlot(brewingStandContainer, 1, 79, 58));
++        this.addSlot(lockedSlot(brewingStandContainer, 2, 102, 51));
++        this.addSlot(lockedSlot(brewingStandContainer, 3, 79, 17));
++        this.addSlot(lockedSlot(brewingStandContainer, 4, 17, 17));
++        // Halcyon end
+         // Paper start - Add recipeBrewTime
+         this.addDataSlots(new SimpleContainerData(2) {
+             @Override
+@@ -68,6 +73,17 @@ public class BrewingStandMenu extends AbstractContainerMenu {
+         this.addStandardInventorySlots(playerInventory, 8, 84);
+     }
+ 
++    // Halcyon start - slot that accepts nothing (items already inside old brewing stands can still be taken out)
++    private static Slot lockedSlot(Container container, int index, int x, int y) {
++        return new Slot(container, index, x, y) {
++            @Override
++            public boolean mayPlace(ItemStack stack) {
++                return false;
++            }
++        };
++    }
++    // Halcyon end
++
+     @Override
+     public boolean stillValid(Player player) {
+         if (!this.checkReachable) return true; // CraftBukkit
+diff --git a/net/minecraft/world/level/ServerExplosion.java b/net/minecraft/world/level/ServerExplosion.java
+index 6afcb50d3ea9974e210da068e97f17f23692c701..882a360cfc0af34a4aa33083205894e466941970 100644
+--- a/net/minecraft/world/level/ServerExplosion.java
++++ b/net/minecraft/world/level/ServerExplosion.java
+@@ -379,6 +379,8 @@ public class ServerExplosion implements Explosion {
+         return this.center;
+     }
+ 
++    private java.util.Collection<BlockPos> visitedPositions;
++
+     private List<BlockPos> calculateExplodedPositions() {
+         // Paper start - collision optimisations
+         final ObjectArrayList<BlockPos> ret = new ObjectArrayList<>();
+@@ -478,8 +480,7 @@ public class ServerExplosion implements Explosion {
+             } while (power > 0.0f);
+         }
+ 
+-        org.bukkit.craftbukkit.CraftCoreHider coreHider = (org.bukkit.craftbukkit.CraftCoreHider) org.bukkit.Bukkit.getCoreHider();
+-        coreHider.notifyBlocksDestroyed(this.level.getWorld(), new BlockPos((int) this.center.x, (int) this.center.y, (int) this.center.z), visitedPositions);
++        this.visitedPositions = visitedPositions;
+ 
+         return ret;
+         // Paper end - collision optimisations
+@@ -668,6 +669,8 @@ public class ServerExplosion implements Explosion {
+             profilerFiller.pop();
+         }
+ 
++        this.level.getCraftServer().getCoreHider().notifyBlocksDestroyed(this.level.getWorld(), BlockPos.containing(this.center), this.visitedPositions);
++
+         if (this.fire) {
+             this.createFire(list);
+         }
+diff --git a/net/minecraft/world/level/block/state/BlockBehaviour.java b/net/minecraft/world/level/block/state/BlockBehaviour.java
+index e2efa8ef196088777cafde68effd3307632f8a2d..47c113f0bf225f0fbb43b428cfd6aec2e8f003d1 100644
+--- a/net/minecraft/world/level/block/state/BlockBehaviour.java
++++ b/net/minecraft/world/level/block/state/BlockBehaviour.java
+@@ -195,7 +195,9 @@ public abstract class BlockBehaviour implements FeatureElement {
+                 if (explosion instanceof net.minecraft.world.level.ServerExplosion serverExplosion && serverExplosion.yield < 1.0F && serverExplosion.yield > 0F) {
+                     builder.withParameter(LootContextParams.EXPLOSION_RADIUS, 1.0F / serverExplosion.yield);
+                     // CraftBukkit end
++                }
+ 
++                if(explosion instanceof net.minecraft.world.level.ServerExplosion serverExplosion) {
+                     if(serverExplosion.yield == 0F) {
+                         level.setBlock(pos, Blocks.AIR.defaultBlockState(), 3);
+                         block.wasExploded(level, pos, explosion);
+diff --git a/net/minecraft/world/waypoints/WaypointTransmitter.java b/net/minecraft/world/waypoints/WaypointTransmitter.java
+index 5d1c933dfa862d0733777d305563a89ea7827f07..6737a6e8aba2c4db9440e1bdf6a544cb914b497e 100644
+--- a/net/minecraft/world/waypoints/WaypointTransmitter.java
++++ b/net/minecraft/world/waypoints/WaypointTransmitter.java
+@@ -21,6 +21,7 @@ public interface WaypointTransmitter extends Waypoint {
+ 
+     static boolean doesSourceIgnoreReceiver(LivingEntity entity, ServerPlayer player) {
+         if (!player.getBukkitEntity().canSee(entity.getBukkitEntity())) return true; // Paper - ignore if entity is hidden from player
++        if (player.level().getCraftServer().getCoreHider().shouldHideEntity(entity, player)) return true;
+         if (player.isSpectator()) {
+             return false;
+         } else if (!entity.isSpectator() && !entity.hasIndirectPassenger(player)) {

@@ -3,9 +3,6 @@ package org.bukkit.craftbukkit;
 
 import io.papermc.paper.world.CoreHider;
 import it.unimi.dsi.fastutil.ints.Int2IntOpenHashMap;
-import it.unimi.dsi.fastutil.ints.IntArrayList;
-import it.unimi.dsi.fastutil.ints.IntList;
-import it.unimi.dsi.fastutil.ints.IntOpenHashSet;
 import it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap;
 import it.unimi.dsi.fastutil.longs.LongArrayFIFOQueue;
 import it.unimi.dsi.fastutil.longs.LongArrayList;
@@ -17,28 +14,25 @@ import java.util.Collection;
 import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.HashSet;
-import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Predicate;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.SectionPos;
-import net.minecraft.network.protocol.game.ClientboundAddEntityPacket;
-import net.minecraft.network.protocol.game.ClientboundRemoveEntitiesPacket;
-import net.minecraft.network.protocol.game.ClientboundSetEntityDataPacket;
+import net.minecraft.network.protocol.Packet;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.HlcyRegion;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.level.Level;
+import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
-import net.minecraft.world.phys.AABB;
+import net.minecraft.world.level.chunk.LevelChunk;
 import org.bukkit.Bukkit;
 import org.bukkit.Location;
 import org.bukkit.Material;
@@ -69,6 +63,11 @@ public class CraftCoreHider implements CoreHider {
     private BlockPos blueSignPos;
     private BlockPos redSignPos;
 
+    public CraftCoreHider() {
+        blueChamberByPos.defaultReturnValue(-1);
+        redChamberByPos.defaultReturnValue(-1);
+    }
+
     @Override
     public void refresh() {
         applyRayTrace();
@@ -96,12 +95,14 @@ public class CraftCoreHider implements CoreHider {
 
     @Override
     public void addBluePlayer(final Player player) {
+        teamRed.remove(player.getUniqueId());
         teamBlue.add(player.getUniqueId());
         player.recalculateTechHider();
     }
 
     @Override
     public void addRedPlayer(final Player player) {
+        teamBlue.remove(player.getUniqueId());
         teamRed.add(player.getUniqueId());
         player.recalculateTechHider();
     }
@@ -217,7 +218,7 @@ public class CraftCoreHider implements CoreHider {
         for (int z = region.minZ(); z <= region.maxZ(); z++) {
             Block block = world.getBlockAt(pos.getX(), pos.getY(), z);
             BlockPos unhiddenPos = new BlockPos(pos.getX(), pos.getY(), z);
-            if (unhidden.add(pos)) {
+            if (unhidden.add(unhiddenPos)) {
                 changedBySection.computeIfAbsent(SectionPos.of(unhiddenPos), k -> new ArrayList<>()).add(unhiddenPos);
             }
             if (isBlocked.test(block)) break;
@@ -227,7 +228,7 @@ public class CraftCoreHider implements CoreHider {
         for (int z = region.maxZ(); z >= region.minZ(); z--) {
             Block block = world.getBlockAt(pos.getX(), pos.getY(), z);
             BlockPos unhiddenPos = new BlockPos(pos.getX(), pos.getY(), z);
-            if (unhidden.add(pos)) {
+            if (unhidden.add(unhiddenPos)) {
                 changedBySection.computeIfAbsent(SectionPos.of(unhiddenPos), k -> new ArrayList<>()).add(unhiddenPos);
             }
             if (isBlocked.test(block)) break;
@@ -237,7 +238,7 @@ public class CraftCoreHider implements CoreHider {
         for (int y = region.maxY(); y >= region.minY(); y--) {
             Block block = world.getBlockAt(pos.getX(), y, pos.getZ());
             BlockPos unhiddenPos = new BlockPos(pos.getX(), y, pos.getZ());
-            if (unhidden.add(pos)) {
+            if (unhidden.add(unhiddenPos)) {
                 changedBySection.computeIfAbsent(SectionPos.of(unhiddenPos), k -> new ArrayList<>()).add(unhiddenPos);
             }
             if (isBlocked.test(block)) break;
@@ -247,7 +248,7 @@ public class CraftCoreHider implements CoreHider {
         for (int x = region.minX(); x <= region.maxX(); x++) {
             Block block = world.getBlockAt(x, pos.getY(), pos.getZ());
             BlockPos unhiddenPos = new BlockPos(x, pos.getY(), pos.getZ());
-            if (unhidden.add(pos)) {
+            if (unhidden.add(unhiddenPos)) {
                 changedBySection.computeIfAbsent(SectionPos.of(unhiddenPos), k -> new ArrayList<>()).add(unhiddenPos);
             }
             if (isBlocked.test(block)) break;
@@ -257,7 +258,7 @@ public class CraftCoreHider implements CoreHider {
         for (int x = region.maxX(); x >= region.minX(); x--) {
             Block block = world.getBlockAt(x, pos.getY(), pos.getZ());
             BlockPos unhiddenPos = new BlockPos(x, pos.getY(), pos.getZ());
-            if (unhidden.add(pos)) {
+            if (unhidden.add(unhiddenPos)) {
                 changedBySection.computeIfAbsent(SectionPos.of(unhiddenPos), k -> new ArrayList<>()).add(unhiddenPos);
             }
             if (isBlocked.test(block)) break;
@@ -273,127 +274,15 @@ public class CraftCoreHider implements CoreHider {
         }
     }
 
-    private final ConcurrentMap<Integer, Entity> entityLookup = new ConcurrentHashMap<>();
-
-    public void tick() {
-        ServerLevel level = MinecraftServer.getServer().overworld();
-        if (red == null || blue == null) return;
-
-        IntOpenHashSet currentlyHidden = new IntOpenHashSet();
-
-        List<Entity> blueEntities = getEntitiesInRegion(level, blue);
-        List<Entity> redEntities = getEntitiesInRegion(level, red);
-
-        IntArrayList newlyHiddenBlue = new IntArrayList();
-        IntArrayList newlyHiddenRed = new IntArrayList();
-
-        for (Entity entity : blueEntities) {
-            if (unhiddenBlue.contains(entity.blockPosition())) continue;
-
-            entityLookup.put(entity.getId(), entity);
-
-            if (currentlyHidden.add(entity.getId())) {
-                newlyHiddenBlue.add(entity.getId());
-            }
-        }
-
-        for (Entity entity : redEntities) {
-            if (unhiddenRed.contains(entity.blockPosition())) continue;
-
-            entityLookup.put(entity.getId(), entity);
-
-            if (currentlyHidden.add(entity.getId())) {
-                newlyHiddenRed.add(entity.getId());
-            }
-        }
-
-        if (!newlyHiddenBlue.isEmpty()) {
-            sendBatchHide(newlyHiddenBlue, serverPlayer -> {
-                UUID uuid = serverPlayer.getUUID();
-                return !this.teamBlue.contains(uuid);
-            });
-        }
-        if (!newlyHiddenRed.isEmpty()) {
-            sendBatchHide(newlyHiddenRed, serverPlayer -> {
-                UUID uuid = serverPlayer.getUUID();
-                return !this.teamRed.contains(uuid);
-            });
-        }
-
-        List<Entity> toShow = new ArrayList<>();
-        Iterator<Integer> it = entityLookup.keySet().iterator();
-        while (it.hasNext()) {
-            int id = it.next();
-            if (!currentlyHidden.contains(id)) {
-                Entity entity = entityLookup.remove(id);
-                if (entity != null && !entity.isRemoved()) {
-                    toShow.add(entity);
-                }
-                it.remove();
-            }
-        }
-
-        if (!toShow.isEmpty()) {
-            showEntitiesForPlayers(toShow);
-        }
-    }
-
-    private static void sendBatchHide(
-        IntArrayList ids,
-        Predicate<ServerPlayer> shouldHideFor
-    ) {
-        for (ServerPlayer viewer : MinecraftServer.getServer().getPlayerList().getPlayers()) {
-            if (!shouldHideFor.test(viewer)) continue;
-
-            IntList idList = new IntArrayList(ids.size());
-            for (int i = 0; i < ids.size(); i++) {
-                int id = ids.getInt(i);
-                if (id == viewer.getId()) continue;
-
-                idList.add(id);
-            }
-
-            if (idList.isEmpty()) continue;
-
-            viewer.connection.send(new ClientboundRemoveEntitiesPacket(idList));
-        }
-    }
-
-    private static void showEntitiesForPlayers(List<? extends Entity> tntList) {
-        for (ServerPlayer serverPlayer : MinecraftServer.getServer().getPlayerList().getPlayers()) {
-            for (Entity entity : tntList) {
-                if (entity.getUUID().equals(serverPlayer.getUUID())) continue;
-                ClientboundAddEntityPacket addPacket =
-                    new ClientboundAddEntityPacket(
-                        entity.getId(),
-                        entity.getUUID(),
-                        entity.getX(),
-                        entity.getY(),
-                        entity.getZ(),
-                        entity.getXRot(),
-                        entity.getYRot(),
-                        entity.getType(),
-                        0,
-                        entity.getDeltaMovement(),
-                        entity.getYHeadRot()
-                    );
-                serverPlayer.connection.send(addPacket);
-                serverPlayer.connection.send(new ClientboundSetEntityDataPacket(
-                    entity.getId(), entity.getEntityData().packAll()));
-            }
-        }
-    }
-
-    private static List<Entity> getEntitiesInRegion(ServerLevel level, HlcyRegion region) {
-        AABB box = new AABB(
-            region.minX(), region.minY(), region.minZ(),
-            region.maxX(), region.maxY(), region.maxZ()
-        );
-        return level.getEntitiesOfClass(Entity.class, box);
+    public boolean shouldHideEntity(Entity entity, ServerPlayer player) {
+        return entity != player
+            && entity.level().dimension() == Level.OVERWORLD
+            && shouldHideCore(entity.blockPosition(), player.getUUID());
     }
 
     private void calculateBlue(org.bukkit.World world) {
         unhiddenBlue.clear();
+        unhiddenBlueChambers.clear();
         if (blue != null) {
             //Front
             for (int x = blue.minX(); x <= blue.maxX(); x++) {
@@ -478,6 +367,7 @@ public class CraftCoreHider implements CoreHider {
 
     private void calculateRed(org.bukkit.World world) {
         unhiddenRed.clear();
+        unhiddenRedChambers.clear();
         if (red != null) {
             //Front
             for (int x = red.minX(); x <= red.maxX(); x++) {
@@ -789,6 +679,16 @@ public class CraftCoreHider implements CoreHider {
             for (ServerPlayer serverPlayer : level.players()) {
                 serverPlayer.connection.send(packet);
             }
+
+            // hidden block entities are left out of the chunk packets
+            for (BlockPos pos : positions) {
+                BlockEntity blockEntity = level.getBlockEntity(pos);
+                Packet<?> update = blockEntity == null ? null : blockEntity.getUpdatePacket();
+                if (update == null) continue;
+                for (ServerPlayer serverPlayer : level.players()) {
+                    serverPlayer.connection.send(update);
+                }
+            }
         }
     }
 
@@ -804,6 +704,14 @@ public class CraftCoreHider implements CoreHider {
 
     public BlockPos getRedSignPos() {
         return redSignPos;
+    }
+
+    public boolean touches(LevelChunk chunk, int sectionMinY) {
+        return touches(red, chunk, sectionMinY) || touches(blue, chunk, sectionMinY);
+    }
+
+    private static boolean touches(HlcyRegion region, LevelChunk chunk, int sectionMinY) {
+        return region != null && region.isInsideChunk(chunk) && sectionMinY + 15 >= region.minY() && sectionMinY <= region.maxY();
     }
 
     public boolean isTeamBlue(UUID uuid) {

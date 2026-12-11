@@ -118,6 +118,7 @@ import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.entity.SignBlockEntity;
 import net.minecraft.world.level.block.entity.SignText;
 import net.minecraft.world.level.border.BorderChangeListener;
+import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.saveddata.maps.MapDecoration;
 import net.minecraft.world.level.saveddata.maps.MapId;
@@ -3209,22 +3210,24 @@ public class CraftPlayer extends CraftHumanEntity implements Player, PluginMessa
         return hideTechIf;
     }
 
+    private boolean techHiderResendScheduled;
+
+    // several changes in a row only resend the chunks once
     @Override
     public void recalculateTechHider() {
-        int viewDist = this.getWorld().getViewDistance();
+        if (this.techHiderResendScheduled) return;
+        this.techHiderResendScheduled = true;
+        net.minecraft.server.MinecraftServer.getServer().scheduleOnMain(this::resendTechHiderChunks);
+    }
 
-        int cx = this.getLocation().getBlockX() >> 4;
-        int cz = this.getLocation().getBlockZ() >> 4;
+    private void resendTechHiderChunks() {
+        this.techHiderResendScheduled = false;
+        ServerPlayer handle = this.getHandle();
+        if (handle.connection == null || handle.moonrise$getChunkLoader() == null) return;
 
-        for (int x = cx - viewDist; x <= cx + viewDist; x++) {
-            for (int z = cz - viewDist; z <= cz + viewDist; z++) {
-                if (this.getWorld().isChunkLoaded(x, z)) {
-                    this.getWorld().refreshChunk(x, z);
-                    LevelChunk chunk = this.getHandle().level().getChunkSource().getChunkNow(x, z);
-                    if (chunk != null)
-                        PlayerChunkSender.sendChunk(this.getHandle().connection, this.getHandle().level(), chunk);
-                }
-            }
+        for (long key : FeatureHooks.getSentChunkKeys(handle)) {
+            LevelChunk chunk = handle.level().getChunkSource().getChunkNow(ChunkPos.getX(key), ChunkPos.getZ(key));
+            if (chunk != null) PlayerChunkSender.sendChunk(handle.connection, handle.level(), chunk);
         }
     }
 

@@ -5,6 +5,7 @@ import java.util.EnumSet;
 import net.minecraft.core.BlockPos;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.block.state.properties.BlockStateProperties;
 import org.bukkit.Material;
 import org.bukkit.craftbukkit.entity.CraftPlayer;
 
@@ -34,6 +35,10 @@ public class BlockHider {
         if (predicate == null) return blocks.contains(material);
 
         return predicate.test(material, pos.getX(), pos.getY(), pos.getZ());
+    }
+
+    public static Material getMaterial(BlockState state) {
+        return state.getValueOrElse(BlockStateProperties.WATERLOGGED, false) ? Material.WATER : state.getBukkitMaterial();
     }
 
     public static BlockState getState(CraftPlayer player) {

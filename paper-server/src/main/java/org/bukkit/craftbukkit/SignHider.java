@@ -109,17 +109,17 @@ public class SignHider {
         player.connection.send(new ClientboundBlockUpdatePacket(pos, signState));
 
         CompletableFuture.delayedExecutor(100, TimeUnit.MILLISECONDS).execute(() -> {
-            CompoundTag nbt = new CompoundTag();
-            nbt.putInt("x", pos.getX());
-            nbt.putInt("y", pos.getY());
-            nbt.putInt("z", pos.getZ());
-
-            player.connection.send(new ClientboundBlockEntityDataPacket(
-                pos,
-                BlockEntityType.SIGN,
-                modifyNBT(player, nbt)
-            ), null);
+            player.connection.send(stolenSignData(player, pos), null);
         });
+    }
+
+    public static ClientboundBlockEntityDataPacket stolenSignData(ServerPlayer player, BlockPos pos) {
+        CompoundTag nbt = new CompoundTag();
+        nbt.putInt("x", pos.getX());
+        nbt.putInt("y", pos.getY());
+        nbt.putInt("z", pos.getZ());
+
+        return new ClientboundBlockEntityDataPacket(pos, BlockEntityType.SIGN, modifyNBT(player, nbt));
     }
 
     private static final String KEY = "Halcyon-Theft-Protection";

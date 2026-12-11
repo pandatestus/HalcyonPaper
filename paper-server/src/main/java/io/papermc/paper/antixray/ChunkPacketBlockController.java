@@ -3,16 +3,15 @@ package io.papermc.paper.antixray;
 import it.unimi.dsi.fastutil.shorts.ShortArrayList;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.TimeUnit;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.core.SectionPos;
+import net.minecraft.network.protocol.Packet;
+import net.minecraft.network.protocol.game.ClientboundBlockUpdatePacket;
 import net.minecraft.network.protocol.game.ClientboundLevelChunkWithLightPacket;
 import net.minecraft.network.protocol.game.ClientboundSectionBlocksUpdatePacket;
 import net.minecraft.network.protocol.game.ServerboundPlayerActionPacket;
 import net.minecraft.server.MinecraftServer;
-import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.level.ServerPlayerGameMode;
 import net.minecraft.world.level.ChunkPos;
@@ -20,7 +19,6 @@ import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
-import net.minecraft.world.level.block.state.properties.BlockStateProperties;
 import net.minecraft.world.level.chunk.GlobalPalette;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.chunk.LevelChunkSection;
@@ -29,6 +27,7 @@ import net.minecraft.world.level.chunk.PalettedContainer;
 import org.bukkit.Material;
 import org.bukkit.craftbukkit.BlockHider;
 import org.bukkit.craftbukkit.CraftCoreHider;
+import org.bukkit.craftbukkit.SignHider;
 import org.bukkit.craftbukkit.entity.CraftPlayer;
 
 public class ChunkPacketBlockController {
@@ -81,11 +80,22 @@ public class ChunkPacketBlockController {
         bitStorageWriter.setBuffer(chunkPacketInfo.getBuffer());
 
         BlockState disguiseState = BlockHider.getState(player.getBukkitEntity());
+        BlockPos blueSign = coreHider.isTeamBlue(player.getUUID()) ? null : coreHider.getBlueSignPos();
+        BlockPos redSign = coreHider.isTeamRed(player.getUUID()) ? null : coreHider.getRedSignPos();
+        BlockPos.MutableBlockPos worldPos = new BlockPos.MutableBlockPos();
 
         for (int chunkSectionIndex = 0; chunkSectionIndex <= maxChunkSectionIndex; chunkSectionIndex++) {
 
             LevelChunkSection section = chunk.getSections()[chunkSectionIndex];
             if (section == null || section.hasOnlyAir()) {
+                continue;
+            }
+
+            // a custom predicate may hide any block, so only the default one can be ruled out by the palette
+            int sectionMinY = chunk.getSectionYFromSectionIndex(chunkSectionIndex) << 4;
+            if (player.getBukkitEntity().getHideTechIf() == null
+                && !coreHider.touches(chunk, sectionMinY)
+                && !section.maybeHas(state -> BlockHider.getBlocks().contains(BlockHider.getMaterial(state)))) {
                 continue;
             }
 
@@ -97,7 +107,7 @@ public class ChunkPacketBlockController {
             int paletteSize = palette.getSize();
 
             for (int disguiseI = 0; disguiseI < paletteSize; disguiseI++) {
-                if (palette.valueFor(disguiseI).getBukkitMaterial().name().equalsIgnoreCase(disguiseState.getBukkitMaterial().name())) {
+                if (palette.valueFor(disguiseI) == disguiseState) {
                     disguiseIndex = disguiseI;
                     break;
                 }
@@ -112,9 +122,7 @@ public class ChunkPacketBlockController {
 
                     ClientboundSectionBlocksUpdatePacket updatePacket = new ClientboundSectionBlocksUpdatePacket(sectionPos, positions.toShortArray(), newStates);
 
-                    CompletableFuture.delayedExecutor(50, TimeUnit.MILLISECONDS).execute(() -> {
-                        MinecraftServer.getServer().execute(() -> player.connection.send(updatePacket));
-                    });
+                    chunkPacketInfo.getChunkPacket().getExtraPackets().add(updatePacket);
                 }
                 disguiseIndex = 0;
             }
@@ -132,42 +140,27 @@ public class ChunkPacketBlockController {
                 int localZ = (idx >> 4) & 15;
                 int localY = (idx >> 8) & 15;
 
-                BlockPos worldPos = new BlockPos(
-                    (chunk.getPos().x << 4) + localX,
-                    (chunk.getSectionYFromSectionIndex(chunkSectionIndex) << 4) + localY,
-                    (chunk.getPos().z << 4) + localZ
-                );
+                worldPos.set(chunk.getPos().getMinBlockX() + localX, sectionMinY + localY, chunk.getPos().getMinBlockZ() + localZ);
 
                 int newIndex;
-                Material material = state.getBukkitMaterial();
-                if (state.hasProperty(BlockStateProperties.WATERLOGGED) && state.getValue(BlockStateProperties.WATERLOGGED))
-                    material = Material.WATER;
-
-                BlockPos blueSign = coreHider.getBlueSignPos();
-                BlockPos redSign = coreHider.getRedSignPos();
-                boolean isSignPos = (blueSign != null && blueSign.equals(worldPos) && !coreHider.isTeamBlue(player.getUUID()))
-                    || (redSign != null && redSign.equals(worldPos) && !coreHider.isTeamRed(player.getUUID()));
-
-                if(isSignPos) {
+                if (worldPos.equals(blueSign) || worldPos.equals(redSign)) {
                     int signIndex = -1;
-                    for(int pi = 0; pi < paletteSize; pi++) {
-                        if(palette.valueFor(pi).getBlock() == Blocks.OAK_WALL_SIGN) {
+                    for (int pi = 0; pi < paletteSize; pi++) {
+                        if (palette.valueFor(pi).getBlock() == Blocks.OAK_WALL_SIGN) {
                             signIndex = pi;
                             break;
                         }
                     }
 
-                    newIndex = signIndex != -1 ? signIndex : originalIndex;
+                    newIndex = signIndex != -1 ? signIndex : disguiseIndex;
 
-                    if(signIndex == -1) {
-                        final BlockPos signPos = worldPos;
-                        CompletableFuture.delayedExecutor(250, TimeUnit.MILLISECONDS).execute(() ->
-                            MinecraftServer.getServer().execute(() ->
-                                org.bukkit.craftbukkit.SignHider.sendStolenSign(player, signPos)
-                            )
-                        );
+                    if (signIndex == -1) {
+                        BlockPos signPos = worldPos.immutable();
+                        List<Packet<?>> extraPackets = chunkPacketInfo.getChunkPacket().getExtraPackets();
+                        extraPackets.add(new ClientboundBlockUpdatePacket(signPos, BlockHider.OAK_WALL_SIGN));
+                        extraPackets.add(SignHider.stolenSignData(player, signPos));
                     }
-                } else if (BlockHider.shouldHide(player.getBukkitEntity(), material, worldPos) || coreHider.shouldHideCore(worldPos, player.getUUID())) {
+                } else if (BlockHider.shouldHide(player.getBukkitEntity(), BlockHider.getMaterial(state), worldPos) || coreHider.shouldHideCore(worldPos, player.getUUID())) {
                     newIndex = disguiseIndex;
                 } else {
                     newIndex = originalIndex;
@@ -192,9 +185,7 @@ public class ChunkPacketBlockController {
                 for (int z = 0; z < 16; z++) {
                     BlockState state = section.getBlockState(x, y, z);
                     BlockPos pos = new BlockPos(baseX + x, baseY + y, baseZ + z);
-                    Material material = state.getBukkitMaterial();
-                    if (state.hasProperty(BlockStateProperties.WATERLOGGED) && state.getValue(BlockStateProperties.WATERLOGGED))
-                        material = Material.WATER;
+                    Material material = BlockHider.getMaterial(state);
                     if (BlockHider.shouldHide(player, material, pos) || coreHider.shouldHideCore(pos, player.getUniqueId())) {
                         states.add(disguise);
                         positions.add((short) ((x << 8) | (z << 4) | y));
@@ -207,27 +198,9 @@ public class ChunkPacketBlockController {
     }
 
     public void onBlockChange(Level level, BlockPos blockPos, BlockState newBlockState, BlockState oldBlockState, int flags, int maxUpdateDepth) {
-        updateNearbyBlocks(level, blockPos);
     }
 
     public void onPlayerLeftClickBlock(ServerPlayerGameMode serverPlayerGameMode, BlockPos blockPos, ServerboundPlayerActionPacket.Action action, Direction direction, int worldHeight, int sequence) {
-        updateNearbyBlocks(serverPlayerGameMode.level, blockPos);
-    }
-
-    private void updateNearbyBlocks(Level level, BlockPos blockPos) {
-        updateBlock(level, blockPos.west());
-        updateBlock(level, blockPos.east());
-        updateBlock(level, blockPos.below());
-        updateBlock(level, blockPos.above());
-        updateBlock(level, blockPos.north());
-        updateBlock(level, blockPos.south());
-    }
-
-    private void updateBlock(Level level, BlockPos blockPos) {
-        BlockState blockState = level.getBlockStateIfLoaded(blockPos);
-
-        if (blockState != null) {
-            ((ServerLevel) level).getChunkSource().blockChanged(blockPos);
-        }
     }
 }
+
