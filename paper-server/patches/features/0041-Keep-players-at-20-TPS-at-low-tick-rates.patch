@@ -1,0 +1,176 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: pandatestus <hendrikrinas14@gmail.com>
+Date: Fri, 11 Dec 2026 18:15:55 +0100
+Subject: [PATCH] Keep players at 20 TPS at low tick rates
+
+
+diff --git a/net/minecraft/server/MinecraftServer.java b/net/minecraft/server/MinecraftServer.java
+index 727e1f0e540e691e36496c38cf9c06201b38e547..f905209d481bcebc318a6c81333e5cc8719bc91e 100644
+--- a/net/minecraft/server/MinecraftServer.java
++++ b/net/minecraft/server/MinecraftServer.java
+@@ -1240,6 +1240,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+                     ProfilerFiller profilerFiller = Profiler.get();
+                     profilerFiller.push("tick");
+                     this.tickFrame.start();
++                    this.schedulePlayerTicks(l); // Halcyon - players run normally at low tick rates
+                     this.tickServer(flag ? () -> false : this::haveTime);
+                     // Paper start - rewrite chunk system
+                     final Throwable crash = this.chunkSystemCrash;
+@@ -1376,17 +1377,55 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+         this.waitingForNextTick = true;
+ 
+         try {
+-            this.managedBlock(() -> !this.haveTime());
++            // Halcyon start - players run normally at low tick rates
++            this.managedBlock(() -> {
++                this.tickPlayersIfDue();
++                return !this.haveTime();
++            });
++            // Halcyon end - players run normally at low tick rates
+         } finally {
+             this.waitingForNextTick = false;
+         }
+     }
+ 
++    // Halcyon start - players run normally at low tick rates
++    private int playerTicksLeft;
++    private double playerTickCarry;
++    private long playerTickInterval;
++    private long nextPlayerTickNanos;
++
++    // Spreads as many extra player ticks over the wait for the next tick as are needed to reach 20 per second
++    private void schedulePlayerTicks(long tickLengthNanos) {
++        this.playerTicksLeft = 0;
++        if (!this.tickRateManager.isSlowedDown() || this.playerList.getPlayerCount() == 0) {
++            this.playerTickCarry = 0.0;
++            return;
++        }
++
++        this.playerTickCarry += 20.0 / this.tickRateManager.tickrate() - 1.0;
++        this.playerTicksLeft = (int) this.playerTickCarry;
++        this.playerTickCarry -= this.playerTicksLeft;
++        this.playerTickInterval = tickLengthNanos / (this.playerTicksLeft + 1);
++        this.nextPlayerTickNanos = Util.getNanos() + this.playerTickInterval;
++    }
++
++    private void tickPlayersIfDue() {
++        if (this.playerTicksLeft <= 0 || Util.getNanos() < this.nextPlayerTickNanos) return;
++        this.playerTicksLeft--;
++        this.nextPlayerTickNanos += this.playerTickInterval;
++
++        for (ServerLevel level : this.getAllLevels()) {
++            level.tickPlayersOnly();
++        }
++        this.tickConnection();
++    }
++    // Halcyon end - players run normally at low tick rates
++
+     @Override
+     public void waitForTasks() {
+         boolean isTickTimeLoggingEnabled = this.isTickTimeLoggingEnabled();
+         long l = isTickTimeLoggingEnabled ? Util.getNanos() : 0L;
+-        long l1 = this.waitingForNextTick ? this.nextTickTimeNanos - Util.getNanos() : 100000L;
++        long l1 = this.waitingForNextTick ? (this.playerTicksLeft > 0 ? Math.min(this.nextTickTimeNanos, this.nextPlayerTickNanos) : this.nextTickTimeNanos) - Util.getNanos() : 100000L; // Halcyon - players run normally at low tick rates
+         LockSupport.parkNanos("waiting for tasks", l1);
+         if (isTickTimeLoggingEnabled) {
+             this.idleTimeNanos = this.idleTimeNanos + (Util.getNanos() - l);
+diff --git a/net/minecraft/server/ServerTickRateManager.java b/net/minecraft/server/ServerTickRateManager.java
+index 40338efd1c0e56d869d03f1d0687e7ff0fcbf11a..cd0b8df898f329143761695a839fed9e2ce54459 100644
+--- a/net/minecraft/server/ServerTickRateManager.java
++++ b/net/minecraft/server/ServerTickRateManager.java
+@@ -31,10 +31,31 @@ public class ServerTickRateManager extends TickRateManager {
+     }
+ 
+     private void updateStateToClients() {
+-        this.server.getPlayerList().broadcastAll(ClientboundTickingStatePacket.from(this));
++        this.server.getPlayerList().broadcastAll(this.clientState()); // Halcyon - players run normally at low tick rates
+     }
+ 
++    // Halcyon start - players run normally at low tick rates
++    public boolean isSlowedDown() {
++        return this.tickrate < 20.0F && !this.isSprinting();
++    }
++
++    // The client would slow down the player as well. Instead it keeps running at 20 TPS with a frozen world,
++    // which is stepped by one tick for every tick of the server.
++    private ClientboundTickingStatePacket clientState() {
++        return new ClientboundTickingStatePacket(Math.max(this.tickrate, 20.0F), this.isFrozen() || this.isSlowedDown());
++    }
++
++    @Override
++    public void tick() {
++        super.tick();
++        if (this.isSlowedDown() && this.runsNormally()) {
++            this.server.getPlayerList().broadcastAll(new ClientboundTickingStepPacket(1));
++        }
++    }
++    // Halcyon end - players run normally at low tick rates
++
+     private void updateStepTicks() {
++        if (this.isSlowedDown()) return; // Halcyon - players run normally at low tick rates; stepped in tick()
+         this.server.getPlayerList().broadcastAll(ClientboundTickingStepPacket.from(this));
+     }
+ 
+@@ -125,7 +146,9 @@ public class ServerTickRateManager extends TickRateManager {
+     }
+ 
+     public void updateJoiningPlayer(ServerPlayer player) {
+-        player.connection.send(ClientboundTickingStatePacket.from(this));
+-        player.connection.send(ClientboundTickingStepPacket.from(this));
++        // Halcyon start - players run normally at low tick rates
++        player.connection.send(this.clientState());
++        player.connection.send(new ClientboundTickingStepPacket(this.isSlowedDown() ? 0 : this.frozenTicksToRun()));
++        // Halcyon end - players run normally at low tick rates
+     }
+ }
+diff --git a/net/minecraft/server/level/ServerChunkCache.java b/net/minecraft/server/level/ServerChunkCache.java
+index 0ad748e765d30bfb5426046f79a7cc1c210ffc54..4bd422b769a5978d56527db5f32b9de3edefddce 100644
+--- a/net/minecraft/server/level/ServerChunkCache.java
++++ b/net/minecraft/server/level/ServerChunkCache.java
+@@ -506,6 +506,15 @@ public class ServerChunkCache extends ChunkSource implements ca.spottedleaf.moon
+         this.clearCache();
+     }
+ 
++    // Halcyon start - players run normally at low tick rates
++    // Block changes have to be sent before the connection acknowledges them, otherwise the client reverts them
++    void tickPlayersOnly() {
++        this.runDistanceManagerUpdates();
++        ((ca.spottedleaf.moonrise.patches.chunk_system.level.ChunkSystemServerLevel)this.level).moonrise$getPlayerChunkLoader().tick();
++        this.broadcastChangedChunks(Profiler.get());
++    }
++    // Halcyon end - players run normally at low tick rates
++
+     private void tickChunks() {
+         long gameTime = this.level.getGameTime();
+         long l = gameTime - this.lastInhabitedUpdate;
+diff --git a/net/minecraft/server/level/ServerLevel.java b/net/minecraft/server/level/ServerLevel.java
+index a118b5ac747b38708b908c5c78596aa81f19a20c..73e70ae29bee18ff8c8d7ee25786423d9bea1aaf 100644
+--- a/net/minecraft/server/level/ServerLevel.java
++++ b/net/minecraft/server/level/ServerLevel.java
+@@ -1078,6 +1078,26 @@ public class ServerLevel extends Level implements ServerEntityGetter, WorldGenLe
+     }
+     // Paper end - log detailed entity tick information
+ 
++    // Halcyon start - players run normally at low tick rates
++    public void tickPlayersOnly() {
++        List<ServerPlayer> players = new java.util.ArrayList<>(this.players);
++        for (ServerPlayer player : players) {
++            if (!player.isRemoved() && player.level() == this && !player.isPassenger() && this.entityTickList.contains(player)) {
++                this.guardEntityTick(this::tickNonPassenger, player);
++            }
++        }
++
++        this.chunkSource.tickPlayersOnly();
++
++        for (ServerPlayer player : players) {
++            ChunkMap.TrackedEntity tracker = ((ca.spottedleaf.moonrise.patches.entity_tracker.EntityTrackerEntity)player).moonrise$getTrackedEntity();
++            if (tracker != null && !player.isRemoved() && player.level() == this) {
++                tracker.serverEntity.sendChanges();
++            }
++        }
++    }
++    // Halcyon end - players run normally at low tick rates
++
+     public void tickNonPassenger(Entity entity) {
+         // Paper start - log detailed entity tick information
+         ca.spottedleaf.moonrise.common.util.TickThread.ensureTickThread("Cannot tick an entity off-main");
