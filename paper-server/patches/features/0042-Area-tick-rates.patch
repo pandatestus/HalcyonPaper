@@ -1,0 +1,1121 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: pandatestus <hendrikrinas14@gmail.com>
+Date: Mon, 14 Dec 2026 13:40:56 +0100
+Subject: [PATCH] Area tick rates
+
+
+diff --git a/net/minecraft/commands/Commands.java b/net/minecraft/commands/Commands.java
+index ec1cced129ef42be65d7b2b622638bfae8bd895e..ba8257949dabe4ae9bef5f8149061a73153eea70 100644
+--- a/net/minecraft/commands/Commands.java
++++ b/net/minecraft/commands/Commands.java
+@@ -242,6 +242,7 @@ public class Commands {
+         TellRawCommand.register(this.dispatcher, context);
+         TestCommand.register(this.dispatcher, context);
+         TickCommand.register(this.dispatcher);
++        net.minecraft.server.commands.AreaTickCommand.register(this.dispatcher); // Halcyon - area tick rates
+         TimeCommand.register(this.dispatcher);
+         TitleCommand.register(this.dispatcher, context);
+         TriggerCommand.register(this.dispatcher);
+diff --git a/net/minecraft/server/MinecraftServer.java b/net/minecraft/server/MinecraftServer.java
+index f905209d481bcebc318a6c81333e5cc8719bc91e..fe1bc5a3033d5d52df600ed433dcaec4f652e12a 100644
+--- a/net/minecraft/server/MinecraftServer.java
++++ b/net/minecraft/server/MinecraftServer.java
+@@ -710,6 +710,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+         this.forceDifficulty();
+         for (ServerLevel serverLevel : this.getAllLevels()) {
+             this.prepareLevels(serverLevel.getChunkSource().chunkMap.progressListener, serverLevel);
++            net.minecraft.server.level.HlcyTickAreaFiles.load(serverLevel); // Halcyon - area tick rates
+             // Paper - rewrite chunk system
+             this.server.getPluginManager().callEvent(new org.bukkit.event.world.WorldLoadEvent(serverLevel.getWorld()));
+         }
+@@ -1380,6 +1381,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+             // Halcyon start - players run normally at low tick rates
+             this.managedBlock(() -> {
+                 this.tickPlayersIfDue();
++                this.hlcyTickAreasIfDue(); // Halcyon - area tick rates
+                 return !this.haveTime();
+             });
+             // Halcyon end - players run normally at low tick rates
+@@ -1421,11 +1423,68 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+     }
+     // Halcyon end - players run normally at low tick rates
+ 
++    // Halcyon start - area tick rates
++    private static final long HLCY_AREA_SLICE_NANOS = 2_000_000L; // return to the task queue at least this often
++    private static final long HLCY_AREA_RESERVE_NANOS = 1_000_000L; // keep free before the next normal tick
++    private static final long HLCY_AREA_MAX_BEHIND_NANOS = OVERLOADED_THRESHOLD_NANOS; // catch up lag like the world does, no lost ticks
++
++    // Areas get at least this share of the wall time, even when the world itself leaves no free time (sprint, high tick rate, lag)
++    private static final double HLCY_AREA_MIN_SHARE = 0.5;
++    private static final long HLCY_AREA_MAX_CREDIT_NANOS = 50_000_000L;
++    private long hlcyAreaCreditNanos;
++    private long hlcyAreaLastCreditNanos = Util.getNanos();
++
++    private void hlcyTickAreasIfDue() {
++        long start = Util.getNanos();
++        this.hlcyAreaCreditNanos = Math.min(HLCY_AREA_MAX_CREDIT_NANOS, this.hlcyAreaCreditNanos + (long) ((start - this.hlcyAreaLastCreditNanos) * HLCY_AREA_MIN_SHARE));
++        this.hlcyAreaLastCreditNanos = start;
++        long freeDeadline = Math.min(start + HLCY_AREA_SLICE_NANOS, this.nextTickTimeNanos - HLCY_AREA_RESERVE_NANOS);
++        long deadline = Math.max(freeDeadline, start + Math.min(this.hlcyAreaCreditNanos, HLCY_AREA_SLICE_NANOS));
++
++        java.util.List<ServerLevel> levels = new java.util.ArrayList<>();
++        java.util.List<net.minecraft.server.level.HlcyTickArea> areas = new java.util.ArrayList<>();
++        for (ServerLevel level : this.getAllLevels()) {
++            for (net.minecraft.server.level.HlcyTickArea area : level.hlcyTickAreas) {
++                if (start - area.nextTickNanos > HLCY_AREA_MAX_BEHIND_NANOS) area.nextTickNanos = start - HLCY_AREA_MAX_BEHIND_NANOS;
++                levels.add(level);
++                areas.add(area);
++            }
++        }
++
++        // Round robin: every due area gets one tick per pass, so a fast area cannot starve slower ones
++        long now = start;
++        boolean ticked = true;
++        while (ticked && now < deadline) {
++            ticked = false;
++            for (int i = 0; i < areas.size() && now < deadline; i++) {
++                net.minecraft.server.level.HlcyTickArea area = areas.get(i);
++                if (area.removed || !area.isDue(now)) continue;
++                levels.get(i).hlcyTickArea(area);
++                area.afterTick();
++                ticked = true;
++                now = Util.getNanos();
++            }
++        }
++        this.hlcyAreaCreditNanos = Math.max(0L, this.hlcyAreaCreditNanos - (now - start));
++    }
++
++    private long hlcyNextAreaTickNanos() {
++        long next = Long.MAX_VALUE;
++        for (ServerLevel level : this.getAllLevels()) {
++            for (net.minecraft.server.level.HlcyTickArea area : level.hlcyTickAreas) {
++                if (area.isSprinting()) return Util.getNanos(); // do not park while an area sprints
++                next = Math.min(next, area.nextDueNanos());
++            }
++        }
++        return next;
++    }
++    // Halcyon end - area tick rates
++
+     @Override
+     public void waitForTasks() {
+         boolean isTickTimeLoggingEnabled = this.isTickTimeLoggingEnabled();
+         long l = isTickTimeLoggingEnabled ? Util.getNanos() : 0L;
+-        long l1 = this.waitingForNextTick ? (this.playerTicksLeft > 0 ? Math.min(this.nextTickTimeNanos, this.nextPlayerTickNanos) : this.nextTickTimeNanos) - Util.getNanos() : 100000L; // Halcyon - players run normally at low tick rates
++        long l1 = this.waitingForNextTick ? Math.min(this.playerTicksLeft > 0 ? Math.min(this.nextTickTimeNanos, this.nextPlayerTickNanos) : this.nextTickTimeNanos, this.hlcyNextAreaTickNanos()) - Util.getNanos() : 100000L; // Halcyon - players run normally at low tick rates // Halcyon - area tick rates
+         LockSupport.parkNanos("waiting for tasks", l1);
+         if (isTickTimeLoggingEnabled) {
+             this.idleTimeNanos = this.idleTimeNanos + (Util.getNanos() - l);
+diff --git a/net/minecraft/server/ServerTickRateManager.java b/net/minecraft/server/ServerTickRateManager.java
+index cd0b8df898f329143761695a839fed9e2ce54459..734643479f2cfbd84a4477d857e59315607b2fad 100644
+--- a/net/minecraft/server/ServerTickRateManager.java
++++ b/net/minecraft/server/ServerTickRateManager.java
+@@ -31,9 +31,41 @@ public class ServerTickRateManager extends TickRateManager {
+     }
+ 
+     private void updateStateToClients() {
+-        this.server.getPlayerList().broadcastAll(this.clientState()); // Halcyon - players run normally at low tick rates
++        this.hlcySyncClients(); // Halcyon - players run normally at low tick rates; area tick rates
+     }
+ 
++    // Halcyon start - area tick rates
++    // A player in a tick area gets the area's state instead of the world's
++    private net.minecraft.server.level.HlcyTickArea hlcyAreaOf(ServerPlayer player) {
++        net.minecraft.server.level.HlcyTickArea area = player.level().hlcyAreaAt(player.blockPosition());
++        return area != null && !area.removed ? area : null;
++    }
++
++    private ClientboundTickingStatePacket clientState(ServerPlayer player) {
++        net.minecraft.server.level.HlcyTickArea area = this.hlcyAreaOf(player);
++        if (area == null) return this.clientState();
++        return new ClientboundTickingStatePacket(20.0F, net.minecraft.server.level.ServerLevel.hlcyClientFrozen(area));
++    }
++
++    // Sends each player the tick state of where he is, if it changed
++    public void hlcySyncClients() {
++        for (ServerPlayer player : this.server.getPlayerList().getPlayers()) {
++            ClientboundTickingStatePacket packet = this.clientState(player);
++            long state = ((long) Float.floatToIntBits(packet.tickRate()) << 1) | (packet.isFrozen() ? 1L : 0L);
++            if (player.hlcyClientTickState == state) continue;
++            player.hlcyClientTickState = state;
++            player.connection.send(packet);
++        }
++    }
++
++    // World steps only go to players outside of tick areas, the areas step their own players
++    private void hlcyBroadcastWorldStep(ClientboundTickingStepPacket packet) {
++        for (ServerPlayer player : this.server.getPlayerList().getPlayers()) {
++            if (this.hlcyAreaOf(player) == null) player.connection.send(packet);
++        }
++    }
++    // Halcyon end - area tick rates
++
+     // Halcyon start - players run normally at low tick rates
+     public boolean isSlowedDown() {
+         return this.tickrate < 20.0F && !this.isSprinting();
+@@ -48,15 +80,16 @@ public class ServerTickRateManager extends TickRateManager {
+     @Override
+     public void tick() {
+         super.tick();
++        this.hlcySyncClients(); // Halcyon - area tick rates: players walking in and out of areas
+         if (this.isSlowedDown() && this.runsNormally()) {
+-            this.server.getPlayerList().broadcastAll(new ClientboundTickingStepPacket(1));
++            this.hlcyBroadcastWorldStep(new ClientboundTickingStepPacket(1)); // Halcyon - area tick rates
+         }
+     }
+     // Halcyon end - players run normally at low tick rates
+ 
+     private void updateStepTicks() {
+         if (this.isSlowedDown()) return; // Halcyon - players run normally at low tick rates; stepped in tick()
+-        this.server.getPlayerList().broadcastAll(ClientboundTickingStepPacket.from(this));
++        this.hlcyBroadcastWorldStep(ClientboundTickingStepPacket.from(this)); // Halcyon - area tick rates
+     }
+ 
+     public boolean stepGameIfPaused(int ticks) {
+@@ -147,8 +180,10 @@ public class ServerTickRateManager extends TickRateManager {
+ 
+     public void updateJoiningPlayer(ServerPlayer player) {
+         // Halcyon start - players run normally at low tick rates
+-        player.connection.send(this.clientState());
+-        player.connection.send(new ClientboundTickingStepPacket(this.isSlowedDown() ? 0 : this.frozenTicksToRun()));
++        ClientboundTickingStatePacket state = this.clientState(player); // Halcyon - area tick rates
++        player.hlcyClientTickState = ((long) Float.floatToIntBits(state.tickRate()) << 1) | (state.isFrozen() ? 1L : 0L);
++        player.connection.send(state);
++        player.connection.send(new ClientboundTickingStepPacket(this.isSlowedDown() || this.hlcyAreaOf(player) != null ? 0 : this.frozenTicksToRun()));
+         // Halcyon end - players run normally at low tick rates
+     }
+ }
+diff --git a/net/minecraft/server/commands/AreaTickCommand.java b/net/minecraft/server/commands/AreaTickCommand.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..de82cddede4f9ba00892b74a72026dfa16b8d9cf
+--- /dev/null
++++ b/net/minecraft/server/commands/AreaTickCommand.java
+@@ -0,0 +1,107 @@
++package net.minecraft.server.commands;
++
++import com.mojang.brigadier.CommandDispatcher;
++import com.mojang.brigadier.arguments.FloatArgumentType;
++import com.mojang.brigadier.arguments.IntegerArgumentType;
++import com.mojang.brigadier.exceptions.CommandSyntaxException;
++import com.mojang.brigadier.exceptions.SimpleCommandExceptionType;
++import net.minecraft.commands.CommandSourceStack;
++import net.minecraft.commands.Commands;
++import net.minecraft.commands.arguments.coordinates.BlockPosArgument;
++import net.minecraft.core.BlockPos;
++import net.minecraft.network.chat.Component;
++import net.minecraft.server.level.HlcyTickArea;
++import net.minecraft.server.level.ServerLevel;
++import net.minecraft.world.level.levelgen.structure.BoundingBox;
++
++// Halcyon - area tick rates
++public class AreaTickCommand {
++    private static final SimpleCommandExceptionType NO_AREA = new SimpleCommandExceptionType(Component.literal("No tick area at that position"));
++
++    public static void register(CommandDispatcher<CommandSourceStack> dispatcher) {
++        dispatcher.register(
++            Commands.literal("areatick")
++                .requires(Commands.hasPermission(3))
++                .then(Commands.literal("set")
++                    .then(Commands.argument("from", BlockPosArgument.blockPos())
++                        .then(Commands.argument("to", BlockPosArgument.blockPos())
++                            .then(Commands.argument("rate", FloatArgumentType.floatArg(0.0F, 1000000.0F))
++                                .executes(ctx -> set(ctx.getSource(), BlockPosArgument.getLoadedBlockPos(ctx, "from"), BlockPosArgument.getLoadedBlockPos(ctx, "to"), FloatArgumentType.getFloat(ctx, "rate")))))))
++                .then(Commands.literal("rate")
++                    .then(Commands.argument("pos", BlockPosArgument.blockPos())
++                        .then(Commands.argument("rate", FloatArgumentType.floatArg(0.0F, 1000000.0F))
++                            .executes(ctx -> rate(ctx.getSource(), BlockPosArgument.getBlockPos(ctx, "pos"), FloatArgumentType.getFloat(ctx, "rate"))))))
++                .then(Commands.literal("step")
++                    .then(Commands.argument("pos", BlockPosArgument.blockPos())
++                        .then(Commands.argument("ticks", IntegerArgumentType.integer(1))
++                            .executes(ctx -> step(ctx.getSource(), BlockPosArgument.getBlockPos(ctx, "pos"), IntegerArgumentType.getInteger(ctx, "ticks"))))))
++                .then(Commands.literal("sprint")
++                    .then(Commands.argument("pos", BlockPosArgument.blockPos())
++                        .then(Commands.argument("ticks", IntegerArgumentType.integer(1))
++                            .executes(ctx -> sprint(ctx.getSource(), BlockPosArgument.getBlockPos(ctx, "pos"), IntegerArgumentType.getInteger(ctx, "ticks"))))))
++                .then(Commands.literal("remove")
++                    .then(Commands.argument("pos", BlockPosArgument.blockPos())
++                        .executes(ctx -> remove(ctx.getSource(), BlockPosArgument.getBlockPos(ctx, "pos")))))
++                .then(Commands.literal("list").executes(ctx -> list(ctx.getSource())))
++        );
++    }
++
++    private static int set(CommandSourceStack source, BlockPos from, BlockPos to, float rate) {
++        ServerLevel level = source.getLevel();
++        try {
++            HlcyTickArea area = level.hlcyAddTickArea(BoundingBox.fromCorners(from, to), rate);
++            source.sendSuccess(() -> Component.literal("Tick area " + area.box + " runs at " + (rate > 0 ? rate + " TPS" : "0 TPS (frozen)")), true);
++            return 1;
++        } catch (IllegalArgumentException e) {
++            source.sendFailure(Component.literal(e.getMessage()));
++            return 0;
++        }
++    }
++
++    private static int rate(CommandSourceStack source, BlockPos pos, float rate) throws CommandSyntaxException {
++        HlcyTickArea area = find(source, pos);
++        area.setRate(rate);
++        source.sendSuccess(() -> Component.literal("Tick area " + area.box + " runs at " + (rate > 0 ? rate + " TPS" : "0 TPS (frozen)")), true);
++        return 1;
++    }
++
++    private static int step(CommandSourceStack source, BlockPos pos, int ticks) throws CommandSyntaxException {
++        HlcyTickArea area = find(source, pos);
++        if (!area.isFrozen()) {
++            source.sendFailure(Component.literal("Tick area " + area.box + " is not frozen (set its rate to 0)"));
++            return 0;
++        }
++        area.step(ticks);
++        source.sendSuccess(() -> Component.literal("Stepping tick area " + area.box + " by " + ticks + " ticks"), true);
++        return 1;
++    }
++
++    private static int sprint(CommandSourceStack source, BlockPos pos, int ticks) throws CommandSyntaxException {
++        HlcyTickArea area = find(source, pos);
++        area.sprint(ticks);
++        source.sendSuccess(() -> Component.literal("Sprinting tick area " + area.box + " by " + ticks + " ticks"), true);
++        return 1;
++    }
++
++    private static int remove(CommandSourceStack source, BlockPos pos) throws CommandSyntaxException {
++        HlcyTickArea area = find(source, pos);
++        source.getLevel().hlcyRemoveTickArea(area);
++        source.sendSuccess(() -> Component.literal("Removed tick area " + area.box), true);
++        return 1;
++    }
++
++    private static int list(CommandSourceStack source) {
++        ServerLevel level = source.getLevel();
++        source.sendSuccess(() -> Component.literal(level.hlcyTickAreas.size() + " tick areas, world time " + level.getLevelData().getGameTime()), false);
++        for (HlcyTickArea area : level.hlcyTickAreas) {
++            source.sendSuccess(() -> Component.literal(area.box + " rate=" + area.rate() + (area.isFrozen() ? " (frozen)" : "") + " pending=" + area.pendingTicks() + " ticked=" + area.ticked + " time=" + area.gameTime), false);
++        }
++        return level.hlcyTickAreas.size();
++    }
++
++    private static HlcyTickArea find(CommandSourceStack source, BlockPos pos) throws CommandSyntaxException {
++        HlcyTickArea area = source.getLevel().hlcyAreaAt(pos);
++        if (area == null) throw NO_AREA.create();
++        return area;
++    }
++}
+diff --git a/net/minecraft/server/dedicated/DedicatedServer.java b/net/minecraft/server/dedicated/DedicatedServer.java
+index 98927d4a5fba2a0dcdb147ac10b82c3286ccdc6b..c8b42d9c973a2d19b8ec76cc3d3936091575fbc7 100644
+--- a/net/minecraft/server/dedicated/DedicatedServer.java
++++ b/net/minecraft/server/dedicated/DedicatedServer.java
+@@ -231,6 +231,7 @@ public class DedicatedServer extends MinecraftServer implements ServerInterface
+             return false;
+         }
+ 
++        if (!org.bukkit.craftbukkit.HlcyFightAreas.load()) return false; // Halcyon - fight areas: a broken fight-areas.yml stops the start
+         // CraftBukkit start
+         this.server.loadPlugins();
+         this.server.enablePlugins(org.bukkit.plugin.PluginLoadOrder.STARTUP);
+diff --git a/net/minecraft/server/level/HlcyTickArea.java b/net/minecraft/server/level/HlcyTickArea.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..86960149ea649deb42086481dad6b25f24781668
+--- /dev/null
++++ b/net/minecraft/server/level/HlcyTickArea.java
+@@ -0,0 +1,141 @@
++package net.minecraft.server.level;
++
++import net.minecraft.core.BlockPos;
++import net.minecraft.world.level.ChunkPos;
++import net.minecraft.world.level.BlockEventData;
++import net.minecraft.world.level.block.Block;
++import net.minecraft.world.level.levelgen.structure.BoundingBox;
++import net.minecraft.world.level.material.Fluid;
++import net.minecraft.world.phys.AABB;
++import net.minecraft.world.ticks.LevelChunkTicks;
++import net.minecraft.world.ticks.LevelTicks;
++
++// Halcyon - area tick rates: a box that is ticked with its own rate and its own game time
++public final class HlcyTickArea {
++    public final BoundingBox box;
++    public final AABB aabb;
++    public final LevelTicks<Block> blockTicks;
++    public final LevelTicks<Fluid> fluidTicks;
++    public final it.unimi.dsi.fastutil.objects.ObjectLinkedOpenHashSet<BlockEventData> blockEvents = new it.unimi.dsi.fastutil.objects.ObjectLinkedOpenHashSet<>();
++    public long gameTime;
++    private float rate;
++    private long intervalNanos;
++    public long nextTickNanos;
++    public long ticked; // total area ticks, for /areatick list
++    public volatile boolean removed;
++    // run after every tick of this area, e.g. HlcyCore's RealTickTask
++    final java.util.List<Runnable> tickListeners = new java.util.concurrent.CopyOnWriteArrayList<>();
++    // block entity tickers inside the box, in the order they were added, like Level.blockEntityTickers
++    final java.util.List<net.minecraft.world.level.block.entity.TickingBlockEntity> blockEntityTickers = new java.util.ArrayList<>();
++    private final java.util.List<net.minecraft.world.level.block.entity.TickingBlockEntity> pendingBlockEntityTickers = new java.util.ArrayList<>();
++    // shouldTickBlocksAt per chunk, valid for one block entity pass (1 = ticking, 0 = not)
++    final it.unimi.dsi.fastutil.longs.Long2ByteOpenHashMap tickingChunkCache = new it.unimi.dsi.fastutil.longs.Long2ByteOpenHashMap();
++    {
++        this.tickingChunkCache.defaultReturnValue((byte) -1);
++    }
++    boolean tickingBlockEntities;
++
++    void addTicker(net.minecraft.world.level.block.entity.TickingBlockEntity ticker) {
++        (this.tickingBlockEntities ? this.pendingBlockEntityTickers : this.blockEntityTickers).add(ticker);
++    }
++
++    void flushPendingTickers() {
++        if (!this.pendingBlockEntityTickers.isEmpty()) {
++            this.blockEntityTickers.addAll(this.pendingBlockEntityTickers);
++            this.pendingBlockEntityTickers.clear();
++        }
++    }
++
++    HlcyTickArea(ServerLevel level, BoundingBox box, float rate) {
++        this.box = box;
++        this.aabb = AABB.of(box);
++        this.gameTime = level.getLevelData().getGameTime();
++        this.blockTicks = new LevelTicks<>(level::isPositionTickingWithEntitiesLoaded);
++        this.fluidTicks = new LevelTicks<>(level::isPositionTickingWithEntitiesLoaded);
++        // one container per chunk for the whole life of the area; ServerLevel saves them with the chunk and empties them when it unloads
++        for (int cx = box.minX() >> 4; cx <= box.maxX() >> 4; cx++) {
++            for (int cz = box.minZ() >> 4; cz <= box.maxZ() >> 4; cz++) {
++                this.blockTicks.addContainer(new ChunkPos(cx, cz), new LevelChunkTicks<>());
++                this.fluidTicks.addContainer(new ChunkPos(cx, cz), new LevelChunkTicks<>());
++            }
++        }
++        this.nextTickNanos = net.minecraft.Util.getNanos();
++        this.setRate(rate);
++    }
++
++    public boolean contains(BlockPos pos) {
++        return this.box.isInside(pos);
++    }
++
++    private static final long STEP_INTERVAL_NANOS = 50_000_000L; // steps of a frozen area run at 20 TPS, like /tick step
++    private int stepsLeft;
++    private int sprintLeft;
++
++    public float rate() {
++        return this.rate;
++    }
++
++    // rate 0 freezes the area; it then only ticks for step() and sprint()
++    public void setRate(float rate) {
++        boolean wasFrozen = this.isFrozen();
++        this.rate = Math.max(0.0F, rate);
++        this.intervalNanos = this.rate > 0.0F ? (long) (1_000_000_000.0 / this.rate) : STEP_INTERVAL_NANOS;
++        long now = net.minecraft.Util.getNanos();
++        this.nextTickNanos = wasFrozen ? now + this.intervalNanos : Math.min(this.nextTickNanos, now + this.intervalNanos); // a faster rate must not wait out the old interval
++        this.stepsLeft = 0;
++        this.sprintLeft = 0;
++    }
++
++    public boolean isFrozen() {
++        return this.rate <= 0.0F;
++    }
++
++    // Runs ticks at 20 TPS while frozen; does nothing if the area is not frozen
++    public void step(int ticks) {
++        if (!this.isFrozen() || ticks <= 0) return;
++        if (this.stepsLeft == 0) this.nextTickNanos = net.minecraft.Util.getNanos();
++        this.stepsLeft += ticks;
++    }
++
++    // Runs ticks as fast as the free time between server ticks allows, then returns to the rate (or frozen state)
++    public void sprint(int ticks) {
++        if (ticks > 0) this.sprintLeft += ticks;
++    }
++
++    // Drops the ticks still owed to step() and sprint()
++    public void stopPending() {
++        this.stepsLeft = 0;
++        this.sprintLeft = 0;
++    }
++
++    // Ticks still owed to step() and sprint()
++    public int pendingTicks() {
++        return this.stepsLeft + this.sprintLeft;
++    }
++
++    public boolean isSprinting() {
++        return this.sprintLeft > 0;
++    }
++
++    public boolean isDue(long now) {
++        if (this.sprintLeft > 0) return true;
++        if (this.isFrozen() && this.stepsLeft <= 0) return false;
++        return now >= this.nextTickNanos;
++    }
++
++    // When the next tick is due, for parking the server thread; Long.MAX_VALUE if never
++    public long nextDueNanos() {
++        if (this.sprintLeft > 0) return Long.MIN_VALUE;
++        if (this.isFrozen() && this.stepsLeft <= 0) return Long.MAX_VALUE;
++        return this.nextTickNanos;
++    }
++
++    public void afterTick() {
++        if (this.sprintLeft > 0) {
++            if (--this.sprintLeft == 0) this.nextTickNanos = net.minecraft.Util.getNanos() + this.intervalNanos;
++            return;
++        }
++        if (this.isFrozen()) this.stepsLeft--;
++        this.nextTickNanos += this.intervalNanos;
++    }
++}
+diff --git a/net/minecraft/server/level/HlcyTickAreaFiles.java b/net/minecraft/server/level/HlcyTickAreaFiles.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..2a69c02ae1dc36ed41896541e0b883e68e213607
+--- /dev/null
++++ b/net/minecraft/server/level/HlcyTickAreaFiles.java
+@@ -0,0 +1,90 @@
++package net.minecraft.server.level;
++
++import com.mojang.logging.LogUtils;
++import java.io.File;
++import java.util.List;
++import java.util.regex.Matcher;
++import java.util.regex.Pattern;
++import org.bukkit.configuration.file.YamlConfiguration;
++import org.slf4j.Logger;
++
++// Halcyon - area tick rates: restores the tick rates HlcyCore saved in its area files, before any plugin is enabled.
++// Box = area center (x, y, z of plugins/HlcyCore-Public/Areas/PlotN.yml) + areas.<type>.minCorner/maxCorner of plugins/HlcyCore-Public/config.yml,
++// computed the same way as HlcyCore's Area. Every plot becomes a tick area, so it runs independently of the world;
++// without a "tickrate" entry it runs at 20 TPS.
++public final class HlcyTickAreaFiles {
++    private static final Logger LOGGER = LogUtils.getLogger();
++    private static final File PLUGIN_DIR = new File("plugins/HlcyCore-Public");
++    private static final Pattern PLOT_NUMBER = Pattern.compile("-?\\d+");
++
++    private HlcyTickAreaFiles() {
++    }
++
++    public static void load(ServerLevel level) {
++        File[] files = new File(PLUGIN_DIR, "Areas").listFiles((dir, name) -> name.endsWith(".yml"));
++        if (files == null) return;
++        YamlConfiguration config = YamlConfiguration.loadConfiguration(new File(PLUGIN_DIR, "config.yml"));
++        String worldName = level.getWorld().getName();
++        int loaded = 0;
++        for (File file : files) {
++            try {
++                if (loadArea(level, worldName, config, file)) loaded++;
++            } catch (RuntimeException e) {
++                LOGGER.warn("[AreaTick] could not restore the tick rate of {}: {}", file.getName(), e.getMessage());
++            }
++        }
++        if (loaded > 0) LOGGER.info("[AreaTick] restored {} area tick rates in {}", loaded, worldName);
++    }
++
++    private static boolean loadArea(ServerLevel level, String worldName, YamlConfiguration config, File file) {
++        Matcher matcher = PLOT_NUMBER.matcher(file.getName());
++        if (!matcher.find() || Integer.parseInt(matcher.group()) <= 0) return false; // Plot-1 is HlcyCore's global area
++        YamlConfiguration area = YamlConfiguration.loadConfiguration(file);
++        Double rate = number(area.get("tickrate"));
++        if (rate == null) rate = 20.0;
++        if (!worldName.equals(text(area.get("world"), "world"))) return false;
++        Double x = number(area.get("x"));
++        Double y = number(area.get("y"));
++        Double z = number(area.get("z"));
++        if (x == null || y == null || z == null) return false;
++        String type = text(area.get("type"), "WARGEAR").toUpperCase();
++        int[] min = offset(config, "areas." + type + ".minCorner");
++        int[] max = offset(config, "areas." + type + ".maxCorner");
++        level.hlcyAreaTickSet(
++            floor(x + min[0]), floor(y + min[1]), floor(z + min[2]),
++            floor(x + max[0]), floor(y + max[1]), floor(z + max[2]),
++            rate.floatValue()
++        );
++        return true;
++    }
++
++    // Same rule as HlcyCore's AreaConfig.getOffset: no list of three numbers means no offset
++    private static int[] offset(YamlConfiguration config, String path) {
++        if (!config.isList(path)) return new int[3];
++        List<Integer> list = config.getIntegerList(path);
++        if (list.size() < 3) return new int[3];
++        return new int[] { list.get(0), list.get(1), list.get(2) };
++    }
++
++    private static int floor(double value) {
++        return (int) Math.floor(value);
++    }
++
++    // HlcyCore stores some values JSON-quoted, e.g. '"OFF"'
++    private static String text(Object value, String fallback) {
++        if (value == null) return fallback;
++        String text = String.valueOf(value).trim();
++        if (text.length() >= 2 && text.startsWith("\"") && text.endsWith("\"")) text = text.substring(1, text.length() - 1);
++        return text.isEmpty() ? fallback : text;
++    }
++
++    private static Double number(Object value) {
++        if (value instanceof Number number) return number.doubleValue();
++        if (value == null) return null;
++        try {
++            return Double.parseDouble(text(value, ""));
++        } catch (NumberFormatException e) {
++            return null;
++        }
++    }
++}
+diff --git a/net/minecraft/server/level/ServerLevel.java b/net/minecraft/server/level/ServerLevel.java
+index 73e70ae29bee18ff8c8d7ee25786423d9bea1aaf..8b3f7af0e0017b6d90b468c9c924b90a0e395160 100644
+--- a/net/minecraft/server/level/ServerLevel.java
++++ b/net/minecraft/server/level/ServerLevel.java
+@@ -788,7 +788,7 @@ public class ServerLevel extends Level implements ServerEntityGetter, WorldGenLe
+                 .forEach(
+                     entity -> {
+                         if (!entity.isRemoved()) {
+-                            if (!tickRateManager.isEntityFrozen(entity)) {
++                            if (!tickRateManager.isEntityFrozen(entity) && this.hlcyAreaAt(entity) == null) { // Halcyon - area tick rates
+                                 profilerFiller.push("checkDespawn");
+                                 entity.checkDespawn();
+                                 profilerFiller.pop();
+@@ -1098,6 +1098,338 @@ public class ServerLevel extends Level implements ServerEntityGetter, WorldGenLe
+     }
+     // Halcyon end - players run normally at low tick rates
+ 
++    // Halcyon start - area tick rates
++    public final List<HlcyTickArea> hlcyTickAreas = new java.util.concurrent.CopyOnWriteArrayList<>();
++    // chunk -> areas touching it; replaced as a whole on change, so lookups need no lock
++    private volatile it.unimi.dsi.fastutil.longs.Long2ObjectMap<HlcyTickArea[]> hlcyAreasByChunk = it.unimi.dsi.fastutil.longs.Long2ObjectMaps.emptyMap();
++    private HlcyTickArea hlcyTickingArea; // set while an area ticks, so its own game time is used
++
++    private void hlcyRebuildChunkMap() {
++        it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<HlcyTickArea[]> map = new it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<>();
++        for (HlcyTickArea area : this.hlcyTickAreas) {
++            for (int cx = area.box.minX() >> 4; cx <= area.box.maxX() >> 4; cx++) {
++                for (int cz = area.box.minZ() >> 4; cz <= area.box.maxZ() >> 4; cz++) {
++                    long key = ChunkPos.asLong(cx, cz);
++                    HlcyTickArea[] old = map.get(key);
++                    if (old == null) {
++                        map.put(key, new HlcyTickArea[] { area });
++                    } else {
++                        HlcyTickArea[] grown = java.util.Arrays.copyOf(old, old.length + 1);
++                        grown[old.length] = area;
++                        map.put(key, grown);
++                    }
++                }
++            }
++        }
++        this.hlcyAreasByChunk = map;
++    }
++
++    public boolean hlcyHasAreas() {
++        return !this.hlcyAreasByChunk.isEmpty();
++    }
++
++    public HlcyTickArea hlcyAreaAt(BlockPos pos) {
++        HlcyTickArea[] areas = this.hlcyAreasByChunk.get(ChunkPos.asLong(pos.getX() >> 4, pos.getZ() >> 4));
++        if (areas == null) return null;
++        for (HlcyTickArea area : areas) {
++            if (area.contains(pos)) return area;
++        }
++        return null;
++    }
++
++    // Players always run with the server, everything else inside an area with the area; vehicles carrying a player stay with the player
++    public HlcyTickArea hlcyAreaAt(Entity entity) {
++        if (this.hlcyAreasByChunk.isEmpty() || entity instanceof Player) return null;
++        Entity root = entity.getRootVehicle();
++        if (root instanceof Player) return null;
++        if (root.isVehicle()) {
++            for (Entity passenger : root.getIndirectPassengers()) {
++                if (passenger instanceof Player) return null;
++            }
++        }
++        return this.hlcyAreaAt(entity.blockPosition());
++    }
++
++    // Block entity tickers inside an area live only in the area's list, so neither the world nor other areas scan them
++    @Override
++    public boolean hlcy$addAreaTicker(TickingBlockEntity ticker) {
++        if (this.hlcyAreasByChunk.isEmpty() || !LevelChunk.hlcy$isBlockEntityTicker(ticker)) return false;
++        HlcyTickArea area = this.hlcyAreaAt(ticker.getPos());
++        if (area == null) return false;
++        area.addTicker(ticker);
++        return true;
++    }
++
++    public HlcyTickArea hlcyAddTickArea(BoundingBox box, float rate) {
++        for (HlcyTickArea other : this.hlcyTickAreas) {
++            if (other.box.intersects(box)) throw new IllegalArgumentException("Overlaps an existing tick area " + other.box);
++        }
++        HlcyTickArea area = new HlcyTickArea(this, box, rate);
++        this.blockTicks.moveAreaTo(area.blockTicks, box, area.gameTime - this.getLevelData().getGameTime());
++        this.fluidTicks.moveAreaTo(area.fluidTicks, box, area.gameTime - this.getLevelData().getGameTime());
++        this.blockEvents.removeIf(event -> { if (!box.isInside(event.pos())) return false; area.blockEvents.add(event); return true; });
++        this.hlcyTakeBlockEntityTickers(ticker -> LevelChunk.hlcy$isBlockEntityTicker(ticker) && !ticker.isRemoved() && box.isInside(ticker.getPos()), area.blockEntityTickers);
++        this.hlcyTickAreas.add(area);
++        this.hlcyRebuildChunkMap();
++        this.blockTicks.areaRouter = pos -> { HlcyTickArea a = this.hlcyAreaAt(pos); return a == null ? null : a.blockTicks; };
++        this.fluidTicks.areaRouter = pos -> { HlcyTickArea a = this.hlcyAreaAt(pos); return a == null ? null : a.fluidTicks; };
++        return area;
++    }
++
++    public void hlcyRemoveTickArea(HlcyTickArea area) {
++        if (!this.hlcyTickAreas.remove(area)) return;
++        area.removed = true;
++        this.hlcyRebuildChunkMap();
++        long shift = this.getLevelData().getGameTime() - area.gameTime;
++        area.blockTicks.moveAreaTo(this.blockTicks, area.box, shift);
++        area.fluidTicks.moveAreaTo(this.fluidTicks, area.box, shift);
++        this.blockEvents.addAll(area.blockEvents);
++        area.flushPendingTickers();
++        for (TickingBlockEntity ticker : area.blockEntityTickers) {
++            if (!ticker.isRemoved()) this.blockEntityTickers.add(ticker); // plugin tickers too, not routed by position again
++        }
++        area.blockEntityTickers.clear();
++        if (this.hlcyTickAreas.isEmpty()) {
++            this.blockTicks.areaRouter = null;
++            this.fluidTicks.areaRouter = null;
++        }
++    }
++
++    private static BoundingBox hlcyChunkPart(BoundingBox box, ChunkPos chunkPos) {
++        return new BoundingBox(Math.max(box.minX(), chunkPos.getMinBlockX()), box.minY(), Math.max(box.minZ(), chunkPos.getMinBlockZ()),
++            Math.min(box.maxX(), chunkPos.getMaxBlockX()), box.maxY(), Math.min(box.maxZ(), chunkPos.getMaxBlockZ()));
++    }
++
++    // A chunk starts ticking: its saved ticks were unpacked into the world queue in world time; move those inside areas to the areas
++    private void hlcyPullChunkTicks(ChunkPos chunkPos) {
++        HlcyTickArea[] areas = this.hlcyAreasByChunk.get(chunkPos.toLong());
++        if (areas == null) return;
++        long worldTime = this.getLevelData().getGameTime();
++        for (HlcyTickArea area : areas) {
++            BoundingBox part = hlcyChunkPart(area.box, chunkPos);
++            this.blockTicks.moveAreaTo(area.blockTicks, part, area.gameTime - worldTime);
++            this.fluidTicks.moveAreaTo(area.fluidTicks, part, area.gameTime - worldTime);
++        }
++    }
++
++    // A chunk unloads: it was just saved together with its area ticks (see hlcyAddAreaTicks), so the area drops them
++    private void hlcyDropChunkTicks(ChunkPos chunkPos) {
++        HlcyTickArea[] areas = this.hlcyAreasByChunk.get(chunkPos.toLong());
++        if (areas == null) return;
++        for (HlcyTickArea area : areas) {
++            BoundingBox part = hlcyChunkPart(area.box, chunkPos);
++            area.blockTicks.clearArea(part);
++            area.fluidTicks.clearArea(part);
++        }
++    }
++
++    public boolean hlcyHasAreaTicks(ChunkPos chunkPos) {
++        HlcyTickArea[] areas = this.hlcyAreasByChunk.get(chunkPos.toLong());
++        if (areas == null) return false;
++        for (HlcyTickArea area : areas) {
++            if (area.blockTicks.hlcyCount(chunkPos.toLong()) > 0 || area.fluidTicks.hlcyCount(chunkPos.toLong()) > 0) return true;
++        }
++        return false;
++    }
++
++    // Saves the area ticks of a chunk with the chunk; delays are relative to the area's own time, so they survive a restart
++    public ChunkAccess.PackedTicks hlcyAddAreaTicks(ChunkPos chunkPos, ChunkAccess.PackedTicks packed) {
++        HlcyTickArea[] areas = this.hlcyAreasByChunk.get(chunkPos.toLong());
++        if (areas == null) return packed;
++        List<net.minecraft.world.ticks.SavedTick<Block>> blocks = new ArrayList<>(packed.blocks());
++        List<net.minecraft.world.ticks.SavedTick<Fluid>> fluids = new ArrayList<>(packed.fluids());
++        for (HlcyTickArea area : areas) {
++            blocks.addAll(area.blockTicks.hlcyPack(chunkPos.toLong(), area.gameTime));
++            fluids.addAll(area.fluidTicks.hlcyPack(chunkPos.toLong(), area.gameTime));
++        }
++        return new ChunkAccess.PackedTicks(blocks, fluids);
++    }
++
++    // Plugin API: HlcyCore calls these by reflection, so it needs no new dev bundle. An area is identified by its exact box.
++    private static BoundingBox hlcyBox(int x1, int y1, int z1, int x2, int y2, int z2) {
++        return BoundingBox.fromCorners(new BlockPos(x1, y1, z1), new BlockPos(x2, y2, z2));
++    }
++
++    public HlcyTickArea hlcyAreaWithBox(BoundingBox box) {
++        for (HlcyTickArea area : this.hlcyTickAreas) {
++            if (area.box.equals(box)) return area;
++        }
++        return null;
++    }
++
++    // Creates the area or changes its rate; rate 0 freezes it. Throws IllegalArgumentException if it overlaps another area.
++    public void hlcyAreaTickSet(int x1, int y1, int z1, int x2, int y2, int z2, float rate) {
++        BoundingBox box = hlcyBox(x1, y1, z1, x2, y2, z2);
++        HlcyTickArea area = this.hlcyAreaWithBox(box);
++        if (area != null) {
++            area.setRate(rate);
++        } else {
++            this.hlcyAddTickArea(box, rate);
++        }
++    }
++
++    public boolean hlcyAreaTickRemove(int x1, int y1, int z1, int x2, int y2, int z2) {
++        HlcyTickArea area = this.hlcyAreaWithBox(hlcyBox(x1, y1, z1, x2, y2, z2));
++        if (area == null) return false;
++        this.hlcyRemoveTickArea(area);
++        return true;
++    }
++
++    public boolean hlcyAreaTickStep(int x1, int y1, int z1, int x2, int y2, int z2, int ticks) {
++        HlcyTickArea area = this.hlcyAreaWithBox(hlcyBox(x1, y1, z1, x2, y2, z2));
++        if (area == null || !area.isFrozen()) return false;
++        area.step(ticks);
++        return true;
++    }
++
++    public boolean hlcyAreaTickSprint(int x1, int y1, int z1, int x2, int y2, int z2, int ticks) {
++        HlcyTickArea area = this.hlcyAreaWithBox(hlcyBox(x1, y1, z1, x2, y2, z2));
++        if (area == null) return false;
++        area.sprint(ticks);
++        return true;
++    }
++
++    // Drops the ticks still owed to step and sprint; false if there is no such area
++    public boolean hlcyAreaTickStop(int x1, int y1, int z1, int x2, int y2, int z2) {
++        HlcyTickArea area = this.hlcyAreaWithBox(hlcyBox(x1, y1, z1, x2, y2, z2));
++        if (area == null) return false;
++        area.stopPending();
++        return true;
++    }
++
++    // Ticks still owed to step and sprint, or -1 if there is no such area
++    public int hlcyAreaTickPending(int x1, int y1, int z1, int x2, int y2, int z2) {
++        HlcyTickArea area = this.hlcyAreaWithBox(hlcyBox(x1, y1, z1, x2, y2, z2));
++        return area == null ? -1 : area.pendingTicks();
++    }
++
++    // Runs listener after every tick of the area (on the server thread, with the area's game time); false if there is no such area
++    public boolean hlcyAreaTickAddListener(int x1, int y1, int z1, int x2, int y2, int z2, Runnable listener) {
++        HlcyTickArea area = this.hlcyAreaWithBox(hlcyBox(x1, y1, z1, x2, y2, z2));
++        if (area == null) return false;
++        area.tickListeners.add(listener);
++        return true;
++    }
++
++    public boolean hlcyAreaTickRemoveListener(int x1, int y1, int z1, int x2, int y2, int z2, Runnable listener) {
++        HlcyTickArea area = this.hlcyAreaWithBox(hlcyBox(x1, y1, z1, x2, y2, z2));
++        return area != null && area.tickListeners.remove(listener);
++    }
++
++    // Ticks the ticker in the block entity phase of the area instead of the world's; false if there is no such area
++    public boolean hlcyAreaTickAddTicker(int x1, int y1, int z1, int x2, int y2, int z2, TickingBlockEntity ticker) {
++        HlcyTickArea area = this.hlcyAreaWithBox(hlcyBox(x1, y1, z1, x2, y2, z2));
++        if (area == null) return false;
++        area.addTicker(ticker);
++        return true;
++    }
++
++    // Ticks the area has run since it was created, or -1 if there is no such area
++    public long hlcyAreaTickCount(int x1, int y1, int z1, int x2, int y2, int z2) {
++        HlcyTickArea area = this.hlcyAreaWithBox(hlcyBox(x1, y1, z1, x2, y2, z2));
++        return area == null ? -1L : area.ticked;
++    }
++
++    // The area's rate (0 = frozen), or -1 if there is no such area
++    public float hlcyAreaTickRate(int x1, int y1, int z1, int x2, int y2, int z2) {
++        HlcyTickArea area = this.hlcyAreaWithBox(hlcyBox(x1, y1, z1, x2, y2, z2));
++        return area == null ? -1.0F : area.rate();
++    }
++
++    private void hlcyTickBlockEntities(HlcyTickArea area) {
++        area.tickingBlockEntities = true;
++        try {
++            area.flushPendingTickers();
++            List<TickingBlockEntity> tickers = area.blockEntityTickers;
++            it.unimi.dsi.fastutil.longs.Long2ByteOpenHashMap tickingChunks = area.tickingChunkCache;
++            tickingChunks.clear();
++            // one pass: tick and drop removed tickers at the same time (a ticker removed while ticking goes next pass)
++            int kept = 0;
++            for (int i = 0, size = tickers.size(); i < size; i++) {
++                TickingBlockEntity ticker = tickers.get(i);
++                if (ticker.isRemoved()) continue;
++                long chunk = ChunkPos.asLong(ticker.getPos());
++                byte ticking = tickingChunks.get(chunk);
++                if (ticking < 0) {
++                    ticking = this.shouldTickBlocksAt(chunk) ? (byte) 1 : (byte) 0;
++                    tickingChunks.put(chunk, ticking);
++                }
++                if (ticking == 1) ticker.tick();
++                tickers.set(kept++, ticker);
++            }
++            if (kept < tickers.size()) tickers.subList(kept, tickers.size()).clear();
++        } finally {
++            area.tickingBlockEntities = false;
++        }
++        this.spigotConfig.currentPrimedTnt = 0; // max-tnt-per-tick counts per area tick, as in tickBlockEntities
++    }
++
++    // One tick of the area alone, in the order of tick(): time, scheduled ticks, block events, entities, block entities
++    public void hlcyTickArea(HlcyTickArea area) {
++        this.hlcyTickingArea = area;
++        this.handlingTick = true;
++        try {
++            long time = ++area.gameTime;
++            area.blockTicks.tick(time, paperConfig().environment.maxBlockTicks, this::tickBlock);
++            area.fluidTicks.tick(time, paperConfig().environment.maxFluidTicks, this::tickFluid);
++            this.runBlockEvents(area.blockEvents);
++            this.handlingTick = false;
++            // In the order of the world's entity loop (spawn order), not chunk order: TNT order decides how cannons shoot
++            this.entityTickList.forEach(entity -> {
++                if (entity.isRemoved() || entity instanceof Player || entity.isPassenger() || !area.aabb.contains(entity.getX(), entity.getY(), entity.getZ())) return;
++                if (this.hlcyAreaAt(entity) != area) return;
++                this.guardEntityTick(this::tickNonPassenger, entity);
++            });
++            this.hlcyTickBlockEntities(area);
++            area.ticked++;
++            if (hlcyClientFrozen(area)) {
++                // clients of players in the area run a frozen world, stepped once per area tick (as the world does at low tick rates)
++                net.minecraft.network.protocol.game.ClientboundTickingStepPacket step = new net.minecraft.network.protocol.game.ClientboundTickingStepPacket(1);
++                for (ServerPlayer player : this.players()) {
++                    if (this.hlcyAreaAt(player.blockPosition()) == area) player.connection.send(step);
++                }
++            }
++            for (Runnable listener : area.tickListeners) {
++                try {
++                    listener.run();
++                } catch (Throwable t) {
++                    LOGGER.error("Area tick listener failed in {}", area.box, t);
++                }
++            }
++        } finally {
++            this.handlingTick = false;
++            this.hlcyTickingArea = null;
++        }
++    }
++
++    // Below 20 TPS (and frozen) the client of a player in the area gets a frozen world, stepped once per area tick.
++    // Otherwise it runs normally at 20 TPS, so the player himself never runs faster or slower than the server.
++    public static boolean hlcyClientFrozen(HlcyTickArea area) {
++        return !area.removed && !area.isSprinting() && area.rate() < 20.0F;
++    }
++
++    @Override
++    public long getGameTime() {
++        HlcyTickArea area = this.hlcyTickingArea;
++        return area != null ? area.gameTime : super.getGameTime();
++    }
++
++    private long hlcyGameTimeAt(BlockPos pos) {
++        HlcyTickArea area = this.hlcyAreaAt(pos);
++        return area != null ? area.gameTime : this.getLevelData().getGameTime();
++    }
++
++    @Override
++    public <T> net.minecraft.world.ticks.ScheduledTick<T> createTick(BlockPos pos, T type, int delay, net.minecraft.world.ticks.TickPriority priority) {
++        return new net.minecraft.world.ticks.ScheduledTick<>(type, pos, this.hlcyGameTimeAt(pos) + delay, priority, this.nextSubTickCount());
++    }
++
++    @Override
++    public <T> net.minecraft.world.ticks.ScheduledTick<T> createTick(BlockPos pos, T type, int delay) {
++        return new net.minecraft.world.ticks.ScheduledTick<>(type, pos, this.hlcyGameTimeAt(pos) + delay, this.nextSubTickCount());
++    }
++    // Halcyon end - area tick rates
++
+     public void tickNonPassenger(Entity entity) {
+         // Paper start - log detailed entity tick information
+         ca.spottedleaf.moonrise.common.util.TickThread.ensureTickThread("Cannot tick an entity off-main");
+@@ -1433,6 +1765,7 @@ public class ServerLevel extends Level implements ServerEntityGetter, WorldGenLe
+         // Spigot end
+         chunk.clearAllBlockEntities();
+         chunk.unregisterTickContainerFromLevel(this);
++        this.hlcyDropChunkTicks(chunk.getPos()); // Halcyon - area tick rates
+     }
+ 
+     public void removePlayerImmediately(ServerPlayer player, Entity.RemovalReason reason) {
+@@ -1762,14 +2095,19 @@ public class ServerLevel extends Level implements ServerEntityGetter, WorldGenLe
+ 
+     @Override
+     public void blockEvent(BlockPos pos, Block block, int eventID, int eventParam) {
+-        this.blockEvents.add(new BlockEventData(pos, block, eventID, eventParam));
++        HlcyTickArea area = this.hlcyAreaAt(pos); // Halcyon - area tick rates
++        (area != null ? area.blockEvents : this.blockEvents).add(new BlockEventData(pos, block, eventID, eventParam)); // Halcyon - area tick rates
+     }
+ 
+     private void runBlockEvents() {
++        this.runBlockEvents(this.blockEvents); // Halcyon - area tick rates
++    }
++
++    private void runBlockEvents(it.unimi.dsi.fastutil.objects.ObjectLinkedOpenHashSet<BlockEventData> blockEvents) { // Halcyon - area tick rates
+         this.blockEventsToReschedule.clear();
+ 
+-        while (!this.blockEvents.isEmpty()) {
+-            BlockEventData blockEventData = this.blockEvents.removeFirst();
++        while (!blockEvents.isEmpty()) {
++            BlockEventData blockEventData = blockEvents.removeFirst();
+             if (this.shouldTickBlocksAt(blockEventData.pos())) {
+                 if (this.doBlockEvent(blockEventData)) {
+                     this.server
+@@ -1789,7 +2127,7 @@ public class ServerLevel extends Level implements ServerEntityGetter, WorldGenLe
+             }
+         }
+ 
+-        this.blockEvents.addAll(this.blockEventsToReschedule);
++        blockEvents.addAll(this.blockEventsToReschedule); // Halcyon - area tick rates
+     }
+ 
+     private boolean doBlockEvent(BlockEventData event) {
+@@ -2330,6 +2668,7 @@ public class ServerLevel extends Level implements ServerEntityGetter, WorldGenLe
+ 
+     public void startTickingChunk(LevelChunk chunk) {
+         chunk.unpackTicks(this.getLevelData().getGameTime());
++        this.hlcyPullChunkTicks(chunk.getPos()); // Halcyon - area tick rates
+     }
+ 
+     public void onStructureStartsAvailable(ChunkAccess chunk) {
+diff --git a/net/minecraft/server/level/ServerPlayer.java b/net/minecraft/server/level/ServerPlayer.java
+index 8f94c963f2c59668d72d162f46f7505d6a6b06a5..711484b6a7b141c41b0f6c8afd9d7a16d8ec0fd9 100644
+--- a/net/minecraft/server/level/ServerPlayer.java
++++ b/net/minecraft/server/level/ServerPlayer.java
+@@ -196,6 +196,7 @@ import org.slf4j.Logger;
+ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patches.chunk_system.player.ChunkSystemServerPlayer { // Paper - rewrite chunk system
+     private static final Logger LOGGER = LogUtils.getLogger();
+     public long lastSave = MinecraftServer.currentTick; // Paper - Incremental chunk and player saving
++    public long hlcyClientTickState = Long.MIN_VALUE; // Halcyon - area tick rates: tick state the client was last sent
+     private static final int NEUTRAL_MOB_DEATH_NOTIFICATION_RADII_XZ = 32;
+     private static final int NEUTRAL_MOB_DEATH_NOTIFICATION_RADII_Y = 10;
+     private static final int FLY_STAT_RECORDING_SPEED = 25;
+diff --git a/net/minecraft/world/level/Level.java b/net/minecraft/world/level/Level.java
+index be16627136f7b3979e62308f58b96a2b16ee9f62..082cafc7077695e7cf4ebed36760adecec0ac99c 100644
+--- a/net/minecraft/world/level/Level.java
++++ b/net/minecraft/world/level/Level.java
+@@ -1439,6 +1439,7 @@ public abstract class Level implements LevelAccessor, UUIDLookup<Entity>, AutoCl
+     }
+ 
+     public void addBlockEntityTicker(TickingBlockEntity ticker) {
++        if (this.hlcy$addAreaTicker(ticker)) return; // Halcyon - area tick rates
+         (this.tickingBlockEntities ? this.pendingBlockEntityTickers : this.blockEntityTickers).add(ticker);
+     }
+ 
+@@ -1478,6 +1479,24 @@ public abstract class Level implements LevelAccessor, UUIDLookup<Entity>, AutoCl
+         this.spigotConfig.currentPrimedTnt = 0; // Spigot
+     }
+ 
++    // Halcyon start - area tick rates
++    // Returns true if a tick area took the ticker into its own list
++    public boolean hlcy$addAreaTicker(TickingBlockEntity ticker) {
++        return false;
++    }
++
++    // Moves the matching tickers out of the world lists into target, keeping their order
++    protected void hlcyTakeBlockEntityTickers(java.util.function.Predicate<TickingBlockEntity> filter, List<TickingBlockEntity> target) {
++        java.util.function.Predicate<TickingBlockEntity> take = ticker -> {
++            if (!filter.test(ticker)) return false;
++            target.add(ticker);
++            return true;
++        };
++        this.blockEntityTickers.removeIf(take);
++        this.pendingBlockEntityTickers.removeIf(take);
++    }
++    // Halcyon end - area tick rates
++
+     public <T extends Entity> void guardEntityTick(Consumer<T> consumerEntity, T entity) {
+         try {
+             consumerEntity.accept(entity);
+diff --git a/net/minecraft/world/level/chunk/LevelChunk.java b/net/minecraft/world/level/chunk/LevelChunk.java
+index 75578e6ed7233a03d9b6cd3c6d3997f1c6148392..364da30291536983d1e9c1bfb881e49b4154b19e 100644
+--- a/net/minecraft/world/level/chunk/LevelChunk.java
++++ b/net/minecraft/world/level/chunk/LevelChunk.java
+@@ -252,9 +252,15 @@ public class LevelChunk extends ChunkAccess implements ca.spottedleaf.moonrise.p
+ 
+     @Override
+     public ChunkAccess.PackedTicks getTicksForSerialization(long gametime) {
+-        return new ChunkAccess.PackedTicks(this.blockTicks.pack(gametime), this.fluidTicks.pack(gametime));
++        return this.level.hlcyAddAreaTicks(this.chunkPos, new ChunkAccess.PackedTicks(this.blockTicks.pack(gametime), this.fluidTicks.pack(gametime))); // Halcyon - area tick rates
+     }
+ 
++    // Halcyon start - area tick rates
++    public static boolean hlcy$isBlockEntityTicker(TickingBlockEntity ticker) {
++        return ticker instanceof RebindableTickingBlockEntityWrapper;
++    }
++    // Halcyon end - area tick rates
++
+     @Override
+     public GameEventListenerRegistry getListenerRegistry(int sectionY) {
+         return this.level instanceof ServerLevel serverLevel
+@@ -694,6 +700,7 @@ public class LevelChunk extends ChunkAccess implements ca.spottedleaf.moonrise.p
+             || ((ca.spottedleaf.moonrise.patches.chunk_system.ticks.ChunkSystemLevelChunkTicks)this.fluidTicks).moonrise$isDirty(gameTime)) {
+             return true;
+         }
++        if (this.level.hlcyHasAreaTicks(this.chunkPos)) return true; // Halcyon - area tick rates: saved relative to the area time, like non-empty tick lists above
+ 
+         return super.isUnsaved();
+         // Paper end - rewrite chunk system
+@@ -910,6 +917,7 @@ public class LevelChunk extends ChunkAccess implements ca.spottedleaf.moonrise.p
+         private final T blockEntity;
+         private final BlockEntityTicker<T> ticker;
+         private boolean loggedInvalidBlockState;
++        private BlockState hlcyLastValidState; // Halcyon - skip the valid block check while the state stays the same
+ 
+         BoundTickingBlockEntity(final T blockEntity, final BlockEntityTicker<T> ticker) {
+             this.blockEntity = blockEntity;
+@@ -925,7 +933,8 @@ public class LevelChunk extends ChunkAccess implements ca.spottedleaf.moonrise.p
+                         ProfilerFiller profilerFiller = Profiler.get();
+                         profilerFiller.push(this::getType);
+                         BlockState blockState = LevelChunk.this.getBlockState(blockPos);
+-                        if (this.blockEntity.getType().isValid(blockState)) {
++                        if (blockState == this.hlcyLastValidState || this.blockEntity.getType().isValid(blockState)) { // Halcyon - skip the valid block check while the state stays the same
++                            this.hlcyLastValidState = blockState; // Halcyon
+                             this.ticker.tick(LevelChunk.this.level, this.blockEntity.getBlockPos(), blockState, this.blockEntity);
+                             this.loggedInvalidBlockState = false;
+                         // Paper start - Remove the Block Entity if it's invalid
+diff --git a/net/minecraft/world/ticks/LevelTicks.java b/net/minecraft/world/ticks/LevelTicks.java
+index 7ea0273018b1a364a5e2b7bf57da840383c8ffa5..796750dc7c96744bf8d3e2f2355b2f1bbfbd0bb6 100644
+--- a/net/minecraft/world/ticks/LevelTicks.java
++++ b/net/minecraft/world/ticks/LevelTicks.java
+@@ -48,6 +48,42 @@ public class LevelTicks<T> implements LevelTickAccess<T> {
+         this.tickCheck = tickCheck;
+     }
+ 
++    // Halcyon start - area tick rates
++    // Returns the tick queue of the area that contains the position, or null for the normal queue
++    public java.util.function.Function<BlockPos, LevelTicks<T>> areaRouter;
++
++    private LevelTicks<T> route(BlockPos pos) {
++        return this.areaRouter == null ? null : this.areaRouter.apply(pos);
++    }
++
++    // Moves all ticks inside the box to the target queue; timeShift converts this queue's game time into the target's
++    public void moveAreaTo(LevelTicks<T> target, BoundingBox area, long timeShift) {
++        List<ScheduledTick<T>> list = new ArrayList<>();
++        Predicate<ScheduledTick<T>> predicate = scheduledTick -> area.isInside(scheduledTick.pos());
++        this.forContainersInArea(area, (pos, container) -> container.getAll().filter(predicate).forEach(list::add));
++        this.clearArea(area);
++        list.sort(ScheduledTick.DRAIN_ORDER);
++        for (ScheduledTick<T> tick : list) {
++            target.scheduleDirect(new ScheduledTick<>(tick.type(), tick.pos(), tick.triggerTick() + timeShift, tick.priority(), tick.subTickOrder()));
++        }
++    }
++
++    private void scheduleDirect(ScheduledTick<T> tick) {
++        LevelChunkTicks<T> levelChunkTicks = this.allContainers.get(ChunkPos.asLong(tick.pos()));
++        if (levelChunkTicks != null) levelChunkTicks.schedule(tick);
++    }
++
++    public int hlcyCount(long chunkPos) {
++        LevelChunkTicks<T> levelChunkTicks = this.allContainers.get(chunkPos);
++        return levelChunkTicks == null ? 0 : levelChunkTicks.count();
++    }
++
++    public List<SavedTick<T>> hlcyPack(long chunkPos, long gameTime) {
++        LevelChunkTicks<T> levelChunkTicks = this.allContainers.get(chunkPos);
++        return levelChunkTicks == null ? List.of() : levelChunkTicks.pack(gameTime);
++    }
++    // Halcyon end - area tick rates
++
+     public void addContainer(ChunkPos chunkPos, LevelChunkTicks<T> chunkTicks) {
+         long packedChunkPos = chunkPos.toLong();
+         this.allContainers.put(packedChunkPos, chunkTicks);
+@@ -70,6 +106,7 @@ public class LevelTicks<T> implements LevelTickAccess<T> {
+ 
+     @Override
+     public void schedule(ScheduledTick<T> tick) {
++        LevelTicks<T> area = this.route(tick.pos()); if (area != null) { area.schedule(tick); return; } // Halcyon - area tick rates
+         long packedChunkPos = ChunkPos.asLong(tick.pos());
+         LevelChunkTicks<T> levelChunkTicks = this.allContainers.get(packedChunkPos);
+         if (levelChunkTicks == null) {
+@@ -199,12 +236,14 @@ public class LevelTicks<T> implements LevelTickAccess<T> {
+ 
+     @Override
+     public boolean hasScheduledTick(BlockPos pos, T type) {
++        LevelTicks<T> area = this.route(pos); if (area != null) return area.hasScheduledTick(pos, type); // Halcyon - area tick rates
+         LevelChunkTicks<T> levelChunkTicks = this.allContainers.get(ChunkPos.asLong(pos));
+         return levelChunkTicks != null && levelChunkTicks.hasScheduledTick(pos, type);
+     }
+ 
+     @Override
+     public boolean willTickThisTick(BlockPos pos, T type) {
++        LevelTicks<T> area = this.route(pos); if (area != null) return area.willTickThisTick(pos, type); // Halcyon - area tick rates
+         this.calculateTickSetIfNeeded();
+         return this.toRunThisTickSet.contains(ScheduledTick.probe(type, pos));
+     }

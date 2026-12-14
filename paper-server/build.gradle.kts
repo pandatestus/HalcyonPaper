@@ -386,3 +386,12 @@ fill {
         }
     }
 }
+
+// Halcyon - Easy Deploy: builds the Mojang mapped bundler jar and puts it at build/hlcy/server.jar for upload
+tasks.register<Copy>("hlcyServerJar") {
+    group = "halcyon"
+    description = "Builds the server jar and copies it to build/hlcy/server.jar"
+    from(tasks.createMojmapBundlerJar.flatMap { it.outputZip })
+    into(layout.buildDirectory.dir("hlcy"))
+    rename { "server.jar" }
+}
