@@ -1,0 +1,52 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: pandatestus <hendrikrinas14@gmail.com>
+Date: Wed, 16 Dec 2026 17:17:33 +0100
+Subject: [PATCH] Never kick for flying or invalid movement
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/net/minecraft/server/MinecraftServer.java b/net/minecraft/server/MinecraftServer.java
+index fe1bc5a3033d5d52df600ed433dcaec4f652e12a..47a3e1e7202a576d36cecc76c12b5e122df7bc93 100644
+--- a/net/minecraft/server/MinecraftServer.java
++++ b/net/minecraft/server/MinecraftServer.java
+@@ -2102,7 +2102,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+     }
+ 
+     public boolean isFlightAllowed() {
+-        return this.allowFlight;
++        return true; // Halcyon - never kick for flying, whatever allow-flight says
+     }
+ 
+     public void setFlightAllowed(boolean allow) {
+diff --git a/net/minecraft/server/network/ServerGamePacketListenerImpl.java b/net/minecraft/server/network/ServerGamePacketListenerImpl.java
+index c7da448a5886edd3bd28aec6456281914d6d7749..40eb2c935fe1d73af28f5a2039beb5e01aaef036 100644
+--- a/net/minecraft/server/network/ServerGamePacketListenerImpl.java
++++ b/net/minecraft/server/network/ServerGamePacketListenerImpl.java
+@@ -510,7 +510,7 @@ public class ServerGamePacketListenerImpl
+     public void handleMoveVehicle(ServerboundMoveVehiclePacket packet) {
+         PacketUtils.ensureRunningOnSameThread(packet, this, this.player.level());
+         if (containsInvalidValues(packet.position().x(), packet.position().y(), packet.position().z(), packet.yRot(), packet.xRot())) {
+-            this.disconnect(Component.translatable("multiplayer.disconnect.invalid_vehicle_movement"), org.bukkit.event.player.PlayerKickEvent.Cause.INVALID_VEHICLE_MOVEMENT); // Paper - kick event cause
++            return; // Halcyon - drop the packet instead of kicking
+         } else if (!this.updateAwaitingTeleport() && this.player.hasClientLoaded()) {
+             Entity rootVehicle = this.player.getRootVehicle();
+             // Paper start - Don't allow vehicle movement from players while teleporting
+@@ -741,8 +741,7 @@ public class ServerGamePacketListenerImpl
+         PacketUtils.ensureRunningOnSameThread(packet, this, this.player.level());
+         if (packet.getId() == this.awaitingTeleport) {
+             if (this.awaitingPositionFromClient == null) {
+-                this.disconnect(Component.translatable("multiplayer.disconnect.invalid_player_movement"), org.bukkit.event.player.PlayerKickEvent.Cause.INVALID_PLAYER_MOVEMENT); // Paper - kick event cause
+-                return;
++                return; // Halcyon - drop the packet instead of kicking
+             }
+ 
+             this.player
+@@ -1410,7 +1409,7 @@ public class ServerGamePacketListenerImpl
+     public void handleMovePlayer(ServerboundMovePlayerPacket packet) {
+         PacketUtils.ensureRunningOnSameThread(packet, this, this.player.level());
+         if (containsInvalidValues(packet.getX(0.0), packet.getY(0.0), packet.getZ(0.0), packet.getYRot(0.0F), packet.getXRot(0.0F))) {
+-            this.disconnect(Component.translatable("multiplayer.disconnect.invalid_player_movement"), org.bukkit.event.player.PlayerKickEvent.Cause.INVALID_PLAYER_MOVEMENT); // Paper - kick event cause
++            return; // Halcyon - drop the packet instead of kicking
+         } else {
+             ServerLevel serverLevel = this.player.level();
+             if (!this.player.wonGame && !this.player.isImmobile()) { // CraftBukkit

@@ -1,0 +1,310 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: pandatestus <hendrikrinas14@gmail.com>
+Date: Wed, 16 Dec 2026 17:17:33 +0100
+Subject: [PATCH] Faster and thread-safe area block entities
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/EntityLookup.java b/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/EntityLookup.java
+index 2d24d03bbdb5ee0d862cbfff2219f58afffafe12..ea4e40c7b7d523d5b0ebcf65e02e3ad9a1f5f179 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/EntityLookup.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/EntityLookup.java
+@@ -711,7 +711,7 @@ public abstract class EntityLookup implements LevelEntityGetter<Entity> {
+                 for (int currZ = minZ; currZ <= maxZ; ++currZ) {
+                     for (int currX = minX; currX <= maxX; ++currX) {
+                         final ChunkEntitySlices chunk = region.get(currX | (currZ << REGION_SHIFT));
+-                        if (chunk == null || !chunk.status.isOrAfter(FullChunkStatus.FULL)) {
++                        if (chunk == null || chunk.isEmpty() || !chunk.status.isOrAfter(FullChunkStatus.FULL)) { // Halcyon - skip chunks without entities
+                             continue;
+                         }
+ 
+diff --git a/net/minecraft/server/level/HlcyTickArea.java b/net/minecraft/server/level/HlcyTickArea.java
+index 86960149ea649deb42086481dad6b25f24781668..c9008bcd8954c730bdded2f567b11f29849515fb 100644
+--- a/net/minecraft/server/level/HlcyTickArea.java
++++ b/net/minecraft/server/level/HlcyTickArea.java
+@@ -28,11 +28,6 @@ public final class HlcyTickArea {
+     // block entity tickers inside the box, in the order they were added, like Level.blockEntityTickers
+     final java.util.List<net.minecraft.world.level.block.entity.TickingBlockEntity> blockEntityTickers = new java.util.ArrayList<>();
+     private final java.util.List<net.minecraft.world.level.block.entity.TickingBlockEntity> pendingBlockEntityTickers = new java.util.ArrayList<>();
+-    // shouldTickBlocksAt per chunk, valid for one block entity pass (1 = ticking, 0 = not)
+-    final it.unimi.dsi.fastutil.longs.Long2ByteOpenHashMap tickingChunkCache = new it.unimi.dsi.fastutil.longs.Long2ByteOpenHashMap();
+-    {
+-        this.tickingChunkCache.defaultReturnValue((byte) -1);
+-    }
+     boolean tickingBlockEntities;
+ 
+     void addTicker(net.minecraft.world.level.block.entity.TickingBlockEntity ticker) {
+diff --git a/net/minecraft/server/level/ServerLevel.java b/net/minecraft/server/level/ServerLevel.java
+index 8b3f7af0e0017b6d90b468c9c924b90a0e395160..ff959ebf5f73134295a9e49a7810ff0c14dcee10 100644
+--- a/net/minecraft/server/level/ServerLevel.java
++++ b/net/minecraft/server/level/ServerLevel.java
+@@ -1336,26 +1336,22 @@ public class ServerLevel extends Level implements ServerEntityGetter, WorldGenLe
+         return area == null ? -1.0F : area.rate();
+     }
+ 
++    private long hlcyBlockEntityPass; // numbers the passes of all areas, so a chunk knows if its ticking check is from this one
++
+     private void hlcyTickBlockEntities(HlcyTickArea area) {
+         area.tickingBlockEntities = true;
+         try {
+             area.flushPendingTickers();
+             List<TickingBlockEntity> tickers = area.blockEntityTickers;
+-            it.unimi.dsi.fastutil.longs.Long2ByteOpenHashMap tickingChunks = area.tickingChunkCache;
+-            tickingChunks.clear();
++            long pass = ++this.hlcyBlockEntityPass;
+             // one pass: tick and drop removed tickers at the same time (a ticker removed while ticking goes next pass)
+             int kept = 0;
+             for (int i = 0, size = tickers.size(); i < size; i++) {
+                 TickingBlockEntity ticker = tickers.get(i);
+                 if (ticker.isRemoved()) continue;
+-                long chunk = ChunkPos.asLong(ticker.getPos());
+-                byte ticking = tickingChunks.get(chunk);
+-                if (ticking < 0) {
+-                    ticking = this.shouldTickBlocksAt(chunk) ? (byte) 1 : (byte) 0;
+-                    tickingChunks.put(chunk, ticking);
+-                }
+-                if (ticking == 1) ticker.tick();
+-                tickers.set(kept++, ticker);
++                ticker.hlcyTickInPass(this, pass);
++                if (kept != i) tickers.set(kept, ticker);
++                kept++;
+             }
+             if (kept < tickers.size()) tickers.subList(kept, tickers.size()).clear();
+         } finally {
+diff --git a/net/minecraft/world/level/Level.java b/net/minecraft/world/level/Level.java
+index 082cafc7077695e7cf4ebed36760adecec0ac99c..cd58c45cd70605fe8f4c355478097a49a6327248 100644
+--- a/net/minecraft/world/level/Level.java
++++ b/net/minecraft/world/level/Level.java
+@@ -107,6 +107,7 @@ public abstract class Level implements LevelAccessor, UUIDLookup<Entity>, AutoCl
+     public static final int MAX_ENTITY_SPAWN_Y = 20000000;
+     public static final int MIN_ENTITY_SPAWN_Y = -20000000;
+     public final List<TickingBlockEntity> blockEntityTickers = Lists.newArrayList();
++    public net.minecraft.world.level.chunk.LevelChunk hlcyBlockEntityChunk; // Halcyon - chunk of the block entity ticking in an area pass, else null
+     protected final NeighborUpdater neighborUpdater;
+     private final List<TickingBlockEntity> pendingBlockEntityTickers = Lists.newArrayList();
+     private boolean tickingBlockEntities;
+diff --git a/net/minecraft/world/level/block/entity/HopperBlockEntity.java b/net/minecraft/world/level/block/entity/HopperBlockEntity.java
+index 01ed25d1f895d94485b5fecd98476534cbb26930..5c717c10887d790d55b637d9dd156883e8e1d469 100644
+--- a/net/minecraft/world/level/block/entity/HopperBlockEntity.java
++++ b/net/minecraft/world/level/block/entity/HopperBlockEntity.java
+@@ -153,6 +153,15 @@ public class HopperBlockEntity extends RandomizableContainerBlockEntity implemen
+ 
+         final List<ItemStack> hopperItems = hopper.items;
+ 
++        // Halcyon start - with both empty and used slots the answer is known without looking up stack sizes
++        boolean hasEmpty = false;
++        boolean hasItems = false;
++        for (int i = 0, len = hopperItems.size(); i < len; ++i) {
++            if (hopperItems.get(i).isEmpty()) hasEmpty = true; else hasItems = true;
++        }
++        if (hasEmpty) return hasItems ? HOPPER_HAS_ITEMS : HOPPER_EMPTY;
++        // Halcyon end
++
+         boolean empty = true;
+         boolean full = true;
+ 
+@@ -180,11 +189,24 @@ public class HopperBlockEntity extends RandomizableContainerBlockEntity implemen
+     }
+     // Paper end - Perf: Optimize Hoppers
+ 
++    // Halcyon start
++    private BlockState hlcyEnabledState;
++    private boolean hlcyEnabled;
++
++    private boolean hlcyIsEnabled(BlockState state) {
++        if (state != this.hlcyEnabledState) {
++            this.hlcyEnabledState = state;
++            this.hlcyEnabled = state.getValue(HopperBlock.ENABLED);
++        }
++        return this.hlcyEnabled;
++    }
++    // Halcyon end
++
+     private static boolean tryMoveItems(Level level, BlockPos pos, BlockState state, HopperBlockEntity blockEntity, BooleanSupplier validator) {
+         if (level.isClientSide) {
+             return false;
+         } else {
+-            if (!blockEntity.isOnCooldown() && state.getValue(HopperBlock.ENABLED)) {
++            if (!blockEntity.isOnCooldown() && blockEntity.hlcyIsEnabled(state)) { // Halcyon - remember the property of the last state
+                 boolean flag = false;
+                 final int fullState = getFullState(blockEntity); // Paper - Perf: Optimize Hoppers
+                 if (fullState != HOPPER_EMPTY) { // Paper - Perf: Optimize Hoppers
+@@ -529,7 +551,11 @@ public class HopperBlockEntity extends RandomizableContainerBlockEntity implemen
+ 
+     public static boolean suckInItems(Level level, Hopper hopper) {
+         BlockPos blockPos = BlockPos.containing(hopper.getLevelX(), hopper.getLevelY() + 1.0, hopper.getLevelZ());
+-        BlockState blockState = level.getBlockState(blockPos);
++        // Halcyon start - in an area pass the chunk of the hopper is at hand
++        net.minecraft.world.level.chunk.LevelChunk chunk = level.hlcyBlockEntityChunk;
++        BlockState blockState = chunk != null && chunk.locX == blockPos.getX() >> 4 && chunk.locZ == blockPos.getZ() >> 4 && !level.captureTreeGeneration
++            ? chunk.getBlockState(blockPos) : level.getBlockState(blockPos);
++        // Halcyon end
+         Container sourceContainer = getSourceContainer(level, hopper, blockPos, blockState);
+         if (sourceContainer != null) {
+             Direction direction = Direction.DOWN;
+diff --git a/net/minecraft/world/level/block/entity/ShulkerBoxBlockEntity.java b/net/minecraft/world/level/block/entity/ShulkerBoxBlockEntity.java
+index ebea67223ce1d350087c73dff0cc3fe6d7b47ca0..a8dc1ebc6759ef88ec3f98b8b7a9e6ac962f74bf 100644
+--- a/net/minecraft/world/level/block/entity/ShulkerBoxBlockEntity.java
++++ b/net/minecraft/world/level/block/entity/ShulkerBoxBlockEntity.java
+@@ -99,6 +99,11 @@ public class ShulkerBoxBlockEntity extends RandomizableContainerBlockEntity impl
+         blockEntity.updateAnimation(level, pos, state);
+     }
+ 
++    // Halcyon - closed and done animating: a tick would change nothing
++    public boolean hlcyIsIdle() {
++        return this.animationStatus == ShulkerBoxBlockEntity.AnimationStatus.CLOSED && this.progress == 0.0F && this.progressOld == 0.0F;
++    }
++
+     private void updateAnimation(Level level, BlockPos pos, BlockState state) {
+         this.progressOld = this.progress;
+         switch (this.animationStatus) {
+diff --git a/net/minecraft/world/level/block/entity/TickingBlockEntity.java b/net/minecraft/world/level/block/entity/TickingBlockEntity.java
+index 28e3b73507b988f7234cbf29c4024c88180d0aef..390087d2adb56ff0aef45f5dec8e8d244ae029a9 100644
+--- a/net/minecraft/world/level/block/entity/TickingBlockEntity.java
++++ b/net/minecraft/world/level/block/entity/TickingBlockEntity.java
+@@ -10,4 +10,10 @@ public interface TickingBlockEntity {
+     BlockPos getPos();
+ 
+     String getType();
++
++    // Halcyon start - area tick rates: one tick in block entity pass number `pass` of an area
++    default void hlcyTickInPass(net.minecraft.server.level.ServerLevel level, long pass) {
++        if (level.shouldTickBlocksAt(net.minecraft.world.level.ChunkPos.asLong(this.getPos()))) this.tick();
++    }
++    // Halcyon end
+ }
+diff --git a/net/minecraft/world/level/chunk/ChunkAccess.java b/net/minecraft/world/level/chunk/ChunkAccess.java
+index 182c14b660f8860bed627eed4e01fd4002153e9a..68b0a5a281186db0888b8a94badc4e642621461c 100644
+--- a/net/minecraft/world/level/chunk/ChunkAccess.java
++++ b/net/minecraft/world/level/chunk/ChunkAccess.java
+@@ -79,8 +79,10 @@ public abstract class ChunkAccess implements BiomeManager.NoiseBiomeSource, Ligh
+     // Paper - rewrite chunk system
+     private final Map<Structure, StructureStart> structureStarts = Maps.newHashMap();
+     private final Map<Structure, LongSet> structuresRefences = Maps.newHashMap();
+-    protected final Map<BlockPos, CompoundTag> pendingBlockEntities = Maps.newHashMap();
+-    public final Map<BlockPos, BlockEntity> blockEntities = new Object2ObjectOpenHashMap<>();
++    // Halcyon start - FAWE removes block entities on its own threads while the server thread ticks areas; plain maps got corrupted (failed saves, endless loops)
++    protected final Map<BlockPos, CompoundTag> pendingBlockEntities = new java.util.concurrent.ConcurrentHashMap<>();
++    public final Map<BlockPos, BlockEntity> blockEntities = new java.util.concurrent.ConcurrentHashMap<>();
++    // Halcyon end
+     protected final LevelHeightAccessor levelHeightAccessor;
+     protected final LevelChunkSection[] sections;
+     // CraftBukkit start - SPIGOT-6814: move to IChunkAccess to account for 1.17 to 1.18 chunk upgrading.
+diff --git a/net/minecraft/world/level/chunk/LevelChunk.java b/net/minecraft/world/level/chunk/LevelChunk.java
+index 364da30291536983d1e9c1bfb881e49b4154b19e..d8276eeaeaca3a99b0a9617beee217772018c1dd 100644
+--- a/net/minecraft/world/level/chunk/LevelChunk.java
++++ b/net/minecraft/world/level/chunk/LevelChunk.java
+@@ -77,7 +77,7 @@ public class LevelChunk extends ChunkAccess implements ca.spottedleaf.moonrise.p
+             return "<null>";
+         }
+     };
+-    private final Map<BlockPos, LevelChunk.RebindableTickingBlockEntityWrapper> tickersInLevel = Maps.newHashMap();
++    private final Map<BlockPos, LevelChunk.RebindableTickingBlockEntityWrapper> tickersInLevel = new java.util.concurrent.ConcurrentHashMap<>(); // Halcyon - see ChunkAccess.blockEntities
+     public boolean loaded;
+     public final ServerLevel level; // CraftBukkit - type
+     @Nullable
+@@ -521,6 +521,27 @@ public class LevelChunk extends ChunkAccess implements ca.spottedleaf.moonrise.p
+         return this.loaded || this.level.isClientSide();
+     }
+ 
++    // Halcyon start - area tick rates: the checks before a block entity tick, once per chunk and pass instead of per block entity
++    private static final byte HLCY_NOT_TICKING = 0;
++    private static final byte HLCY_TICKING = 1;
++    private static final byte HLCY_CHECK_EACH = 2; // the world border runs through the chunk
++    private long hlcyPass = -1L;
++    private byte hlcyPassResult;
++
++    private byte hlcyTickingInPass(ServerLevel level, long pass) {
++        if (this.hlcyPass != pass) {
++            this.hlcyPass = pass;
++            long key = this.chunkPos.toLong();
++            if (!level.shouldTickBlocksAt(key) || !this.getFullStatus().isOrAfter(FullChunkStatus.BLOCK_TICKING) || !level.areEntitiesLoaded(key)) {
++                this.hlcyPassResult = HLCY_NOT_TICKING;
++            } else {
++                this.hlcyPassResult = level.getWorldBorder().isWithinBounds(this.chunkPos) ? HLCY_TICKING : HLCY_CHECK_EACH;
++            }
++        }
++        return this.hlcyPassResult;
++    }
++    // Halcyon end
++
+     boolean isTicking(BlockPos pos) {
+         return this.level.getWorldBorder().isWithinBounds(pos)
+             && (
+@@ -924,6 +945,34 @@ public class LevelChunk extends ChunkAccess implements ca.spottedleaf.moonrise.p
+             this.ticker = ticker;
+         }
+ 
++        // Halcyon start - same as tick(), without the checks the pass already made and without the profiler
++        @Override
++        public void hlcyTickInPass(ServerLevel level, long pass) {
++            byte ticking = LevelChunk.this.hlcyTickingInPass(level, pass);
++            if (ticking == HLCY_NOT_TICKING) return;
++            T blockEntity = this.blockEntity;
++            // closed shulkers do nothing; still look at their block now and then, to drop leftovers of replaced blocks
++            if ((pass & 31L) != 0L && blockEntity instanceof net.minecraft.world.level.block.entity.ShulkerBoxBlockEntity shulker && shulker.hlcyIsIdle()) return;
++            if (ticking == HLCY_TICKING && !blockEntity.isRemoved() && blockEntity.hasLevel()) {
++                BlockPos pos = blockEntity.getBlockPos();
++                BlockState state = LevelChunk.this.getBlockStateFinal(pos.getX(), pos.getY(), pos.getZ());
++                if (state == this.hlcyLastValidState) {
++                    try {
++                        level.hlcyBlockEntityChunk = LevelChunk.this;
++                        this.ticker.tick(level, pos, state, blockEntity);
++                        this.loggedInvalidBlockState = false;
++                    } catch (Throwable throwable) {
++                        this.hlcyTickFailed(throwable);
++                    } finally {
++                        level.hlcyBlockEntityChunk = null;
++                    }
++                    return;
++                }
++            }
++            this.tick();
++        }
++        // Halcyon end
++
+         @Override
+         public void tick() {
+             if (!this.blockEntity.isRemoved() && this.blockEntity.hasLevel()) {
+@@ -949,17 +998,21 @@ public class LevelChunk extends ChunkAccess implements ca.spottedleaf.moonrise.p
+ 
+                         profilerFiller.pop();
+                     } catch (Throwable var5) {
+-                        // Paper start - Prevent block entity and entity crashes
+-                        final String msg = String.format("BlockEntity threw exception at %s:%s,%s,%s", LevelChunk.this.getLevel().getWorld().getName(), this.getPos().getX(), this.getPos().getY(), this.getPos().getZ());
+-                        net.minecraft.server.MinecraftServer.LOGGER.error(msg, var5);
+-                        net.minecraft.world.level.chunk.LevelChunk.this.level.getCraftServer().getPluginManager().callEvent(new com.destroystokyo.paper.event.server.ServerExceptionEvent(new com.destroystokyo.paper.exception.ServerInternalException(msg, var5))); // Paper - ServerExceptionEvent
+-                        LevelChunk.this.removeBlockEntity(this.getPos());
+-                        // Paper end - Prevent block entity and entity crashes
++                        this.hlcyTickFailed(var5); // Halcyon - moved to a method
+                     }
+                 }
+             }
+         }
+ 
++        private void hlcyTickFailed(Throwable var5) { // Halcyon
++            // Paper start - Prevent block entity and entity crashes
++            final String msg = String.format("BlockEntity threw exception at %s:%s,%s,%s", LevelChunk.this.getLevel().getWorld().getName(), this.getPos().getX(), this.getPos().getY(), this.getPos().getZ());
++            net.minecraft.server.MinecraftServer.LOGGER.error(msg, var5);
++            net.minecraft.world.level.chunk.LevelChunk.this.level.getCraftServer().getPluginManager().callEvent(new com.destroystokyo.paper.event.server.ServerExceptionEvent(new com.destroystokyo.paper.exception.ServerInternalException(msg, var5))); // Paper - ServerExceptionEvent
++            LevelChunk.this.removeBlockEntity(this.getPos());
++            // Paper end - Prevent block entity and entity crashes
++        }
++
+         @Override
+         public boolean isRemoved() {
+             return this.blockEntity.isRemoved();
+@@ -1008,6 +1061,13 @@ public class LevelChunk extends ChunkAccess implements ca.spottedleaf.moonrise.p
+             this.ticker.tick();
+         }
+ 
++        // Halcyon start
++        @Override
++        public void hlcyTickInPass(ServerLevel level, long pass) {
++            this.ticker.hlcyTickInPass(level, pass);
++        }
++        // Halcyon end
++
+         @Override
+         public boolean isRemoved() {
+             return this.ticker.isRemoved();
