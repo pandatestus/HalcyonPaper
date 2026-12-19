@@ -1,0 +1,18 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: pandatestus <hendrikrinas14@gmail.com>
+Date: Sat, 19 Dec 2026 01:23:52 +0100
+Subject: [PATCH] Record block changes for fight replays
+
+
+diff --git a/net/minecraft/world/level/chunk/LevelChunk.java b/net/minecraft/world/level/chunk/LevelChunk.java
+index d8276eeaeaca3a99b0a9617beee217772018c1dd..540be0cff8c2a64f62b8bff0cbd8bcd1c8a675e2 100644
+--- a/net/minecraft/world/level/chunk/LevelChunk.java
++++ b/net/minecraft/world/level/chunk/LevelChunk.java
+@@ -379,6 +379,7 @@ public class LevelChunk extends ChunkAccess implements ca.spottedleaf.moonrise.p
+             if (blockState == state) {
+                 return null;
+             } else {
++                if (org.bukkit.craftbukkit.HlcyBlockRecorder.active && this.level.dimension() == Level.OVERWORLD) org.bukkit.craftbukkit.HlcyBlockRecorder.add(pos.asLong(), state); // Halcyon - fight replay
+                 Block block = state.getBlock();
+                 this.heightmaps.get(Heightmap.Types.MOTION_BLOCKING).update(i, y, i2, state);
+                 this.heightmaps.get(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES).update(i, y, i2, state);
