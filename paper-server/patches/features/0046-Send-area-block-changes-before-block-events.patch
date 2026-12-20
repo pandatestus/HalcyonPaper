@@ -1,0 +1,33 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: pandatestus <hendrikrinas14@gmail.com>
+Date: Sun, 20 Dec 2026 16:07:45 +0100
+Subject: [PATCH] Send area block changes before block events
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/net/minecraft/server/level/ServerChunkCache.java b/net/minecraft/server/level/ServerChunkCache.java
+index 4bd422b769a5978d56527db5f32b9de3edefddce..ce2b53bbe32154081679611fc2c8bd701bed0fab 100644
+--- a/net/minecraft/server/level/ServerChunkCache.java
++++ b/net/minecraft/server/level/ServerChunkCache.java
+@@ -533,7 +533,7 @@ public class ServerChunkCache extends ChunkSource implements ca.spottedleaf.moon
+         }
+     }
+ 
+-    private void broadcastChangedChunks(ProfilerFiller profiler) {
++    /*private*/ void broadcastChangedChunks(ProfilerFiller profiler) { // Halcyon - area tick rates
+         profiler.push("broadcast");
+ 
+         for (ChunkHolder chunkHolder : this.chunkHoldersToBroadcast) {
+diff --git a/net/minecraft/server/level/ServerLevel.java b/net/minecraft/server/level/ServerLevel.java
+index ff959ebf5f73134295a9e49a7810ff0c14dcee10..4738dbfd2c4de791874c68656ae817e4383b90e0 100644
+--- a/net/minecraft/server/level/ServerLevel.java
++++ b/net/minecraft/server/level/ServerLevel.java
+@@ -1368,6 +1368,8 @@ public class ServerLevel extends Level implements ServerEntityGetter, WorldGenLe
+             long time = ++area.gameTime;
+             area.blockTicks.tick(time, paperConfig().environment.maxBlockTicks, this::tickBlock);
+             area.fluidTicks.tick(time, paperConfig().environment.maxFluidTicks, this::tickFluid);
++            // as in tick(): block changes go out before the block events, else clients move pistons on an old state (ghost blocks)
++            this.chunkSource.broadcastChangedChunks(Profiler.get());
+             this.runBlockEvents(area.blockEvents);
+             this.handlingTick = false;
+             // In the order of the world's entity loop (spawn order), not chunk order: TNT order decides how cannons shoot
