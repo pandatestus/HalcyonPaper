@@ -1,0 +1,53 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: pandatestus <hendrikrinas14@gmail.com>
+Date: Thu, 24 Dec 2026 17:06:53 +0100
+Subject: [PATCH] Remove entities flying into unloaded areas
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+diff --git a/net/minecraft/server/level/ServerLevel.java b/net/minecraft/server/level/ServerLevel.java
+index 4738dbfd2c4de791874c68656ae817e4383b90e0..360ebd5502852b2bbf1093778299018a4a5721f8 100644
+--- a/net/minecraft/server/level/ServerLevel.java
++++ b/net/minecraft/server/level/ServerLevel.java
+@@ -804,6 +804,7 @@ public class ServerLevel extends Level implements ServerEntityGetter, WorldGenLe
+ 
+                                     profilerFiller.push("tick");
+                                     this.guardEntityTick(this::tickNonPassenger, entity);
++                                    if (this.hlcyHasAreas()) this.hlcyDiscardIfUnloaded(entity, null); // Halcyon - area tick rates
+                                     profilerFiller.pop();
+                                 }
+                             }
+@@ -1360,6 +1361,25 @@ public class ServerLevel extends Level implements ServerEntityGetter, WorldGenLe
+         this.spigotConfig.currentPrimedTnt = 0; // max-tnt-per-tick counts per area tick, as in tickBlockEntities
+     }
+ 
++    // Called after an entity was ticked by from (null = the world outside all areas). If it flew into an area that does not run and has no
++    // player in it (HlcyCore's freezeWhenEmpty), it would hang at the edge and go on as soon as someone enters, so it is removed.
++    private void hlcyDiscardIfUnloaded(Entity entity, @Nullable HlcyTickArea from) {
++        if (entity.isRemoved() || entity instanceof Player) return;
++        HlcyTickArea to = this.hlcyAreaAt(entity.blockPosition());
++        if (to == from || entity.countPlayerPassengers() > 0) return;
++        boolean stopped = to != null
++            ? to.isFrozen() && to.pendingTicks() == 0
++            : this.tickRateManager().isFrozen() && !this.tickRateManager().isSteppingForward();
++        if (!stopped && this.isPositionEntityTicking(entity.blockPosition())) return;
++        for (ServerPlayer player : this.players()) {
++            if (this.hlcyAreaAt(player.blockPosition()) == to) return;
++        }
++        for (Entity passenger : entity.getIndirectPassengers()) {
++            passenger.discard(org.bukkit.event.entity.EntityRemoveEvent.Cause.DESPAWN);
++        }
++        entity.discard(org.bukkit.event.entity.EntityRemoveEvent.Cause.DESPAWN);
++    }
++
+     // One tick of the area alone, in the order of tick(): time, scheduled ticks, block events, entities, block entities
+     public void hlcyTickArea(HlcyTickArea area) {
+         this.hlcyTickingArea = area;
+@@ -1377,6 +1397,7 @@ public class ServerLevel extends Level implements ServerEntityGetter, WorldGenLe
+                 if (entity.isRemoved() || entity instanceof Player || entity.isPassenger() || !area.aabb.contains(entity.getX(), entity.getY(), entity.getZ())) return;
+                 if (this.hlcyAreaAt(entity) != area) return;
+                 this.guardEntityTick(this::tickNonPassenger, entity);
++                if (!area.contains(entity.blockPosition())) this.hlcyDiscardIfUnloaded(entity, area);
+             });
+             this.hlcyTickBlockEntities(area);
+             area.ticked++;
