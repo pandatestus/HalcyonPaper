@@ -1,0 +1,106 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: pandatestus <hendrikrinas14@gmail.com>
+Date: Thu, 24 Dec 2026 17:01:13 +0100
+Subject: [PATCH] Faster explosions and block updates
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+diff --git a/net/minecraft/world/level/ServerExplosion.java b/net/minecraft/world/level/ServerExplosion.java
+index 882a360cfc0af34a4aa33083205894e466941970..428feadce2c20907accf3709e2735bd7cf8e2409 100644
+--- a/net/minecraft/world/level/ServerExplosion.java
++++ b/net/minecraft/world/level/ServerExplosion.java
+@@ -379,12 +379,12 @@ public class ServerExplosion implements Explosion {
+         return this.center;
+     }
+ 
+-    private java.util.Collection<BlockPos> visitedPositions;
++    @Nullable
++    private java.util.Collection<BlockPos> visitedPositions; // Halcyon - null while the core hider has no regions
+ 
+     private List<BlockPos> calculateExplodedPositions() {
+         // Paper start - collision optimisations
+         final ObjectArrayList<BlockPos> ret = new ObjectArrayList<>();
+-        final it.unimi.dsi.fastutil.objects.ObjectOpenHashSet<net.minecraft.core.BlockPos> visitedPositions = new it.unimi.dsi.fastutil.objects.ObjectOpenHashSet<>();
+ 
+         final Vec3 center = this.center;
+ 
+@@ -445,8 +445,6 @@ public class ServerExplosion implements Explosion {
+                     break;
+                 }
+ 
+-                visitedPositions.add(cachedBlock.immutablePos);
+-
+                 final BlockState iblockdata = cachedBlock.blockState;
+ 
+                 power -= cachedBlock.resistance;
+@@ -480,7 +478,16 @@ public class ServerExplosion implements Explosion {
+             } while (power > 0.0f);
+         }
+ 
+-        this.visitedPositions = visitedPositions;
++        // Halcyon start - collect the visited blocks once, before hurtEntities puts blocks of its own rays into the cache
++        if (this.level.getCraftServer().getCoreHider().hasRegions()) {
++            this.visitedPositions = new ObjectArrayList<>(this.blockCache.size() + 1);
++            for (final ca.spottedleaf.moonrise.patches.collisions.ExplosionBlockCache visited : this.blockCache.values()) {
++                if (!visited.outOfWorld) {
++                    this.visitedPositions.add(visited.immutablePos);
++                }
++            }
++        }
++        // Halcyon end - collect the visited blocks once
+ 
+         return ret;
+         // Paper end - collision optimisations
+@@ -669,7 +676,9 @@ public class ServerExplosion implements Explosion {
+             profilerFiller.pop();
+         }
+ 
+-        this.level.getCraftServer().getCoreHider().notifyBlocksDestroyed(this.level.getWorld(), BlockPos.containing(this.center), this.visitedPositions);
++        if (this.visitedPositions != null) {
++            this.level.getCraftServer().getCoreHider().notifyBlocksDestroyed(this.level.getWorld(), BlockPos.containing(this.center), this.visitedPositions);
++        }
+ 
+         if (this.fire) {
+             this.createFire(list);
+@@ -766,9 +775,22 @@ public class ServerExplosion implements Explosion {
+     }
+ 
+ 
++    private final it.unimi.dsi.fastutil.objects.Object2FloatOpenHashMap<AABB> tntExposure = new it.unimi.dsi.fastutil.objects.Object2FloatOpenHashMap<>(); // Halcyon - one exposure per TNT position
++
+     // Paper start - Optimize explosions
+     private float getBlockDensity(Vec3 vec3d, Entity entity) {
+         if (!this.level.paperConfig().environment.optimizeExplosions) {
++            // Halcyon start - one exposure per TNT position: TNT lying in the same place gets exactly the same value
++            if (entity instanceof PrimedTnt && entity.fallDistance == 0.0) { // powder snow is solid for falling entities
++                final AABB box = entity.getBoundingBox();
++                float exposure = this.tntExposure.getOrDefault(box, -1.0F);
++                if (exposure < 0.0F) {
++                    exposure = this.getSeenFraction(vec3d, entity, this.directMappedBlockCache, this.mutablePos);
++                    this.tntExposure.put(box, exposure);
++                }
++                return exposure;
++            }
++            // Halcyon end - one exposure per TNT position
+             return this.getSeenFraction(vec3d, entity, this.directMappedBlockCache, this.mutablePos); // Paper - collision optimisations
+         }
+         CacheKey key = new CacheKey(this, entity.getBoundingBox());
+diff --git a/net/minecraft/world/level/redstone/NeighborUpdater.java b/net/minecraft/world/level/redstone/NeighborUpdater.java
+index 332b33a004ab11150cca0cc2cefc26d0286648f5..cb061423ed7429fa86b2506f3142525a93f24eca 100644
+--- a/net/minecraft/world/level/redstone/NeighborUpdater.java
++++ b/net/minecraft/world/level/redstone/NeighborUpdater.java
+@@ -50,12 +50,14 @@ public interface NeighborUpdater {
+         // Paper end - Add source block to BlockPhysicsEvent
+         try {
+             // CraftBukkit start
++            if (org.bukkit.event.block.BlockPhysicsEvent.getHandlerList().getRegisteredListeners().length > 0) { // Halcyon - only build the event if somebody listens
+             org.bukkit.event.block.BlockPhysicsEvent event = new org.bukkit.event.block.BlockPhysicsEvent(org.bukkit.craftbukkit.block.CraftBlock.at(level, pos), org.bukkit.craftbukkit.block.data.CraftBlockData.fromData(state), org.bukkit.craftbukkit.block.CraftBlock.at(level, sourcePos)); // Paper - Add source block to BlockPhysicsEvent
+             level.getCraftServer().getPluginManager().callEvent(event);
+ 
+             if (event.isCancelled()) {
+                 return;
+             }
++            } // Halcyon - only build the event if somebody listens
+             // CraftBukkit end
+             state.handleNeighborChanged(level, pos, neighborBlock, orientation, movedByPiston);
+             // Spigot start

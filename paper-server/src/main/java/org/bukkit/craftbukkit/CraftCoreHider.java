@@ -592,8 +592,12 @@ public class CraftCoreHider implements CoreHider {
     private static final Map<SectionPos, List<BlockPos>> pendingUpdates = new HashMap<>();
     private static boolean flushScheduled = false;
 
+    public boolean hasRegions() {
+        return blue != null && red != null;
+    }
+
     public void notifyBlocksDestroyed(World world, BlockPos origin, Collection<BlockPos> destroyedPositions) {
-        if (blue == null || red == null) return;
+        if (!hasRegions()) return;
 
         ServerLevel level = ((CraftWorld) world).getHandle();
         destroyedPositions.add(origin);
