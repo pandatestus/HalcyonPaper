@@ -1,0 +1,2908 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: pandatestus <hendrikrinas14@gmail.com>
+Date: Fri, 25 Dec 2026 20:52:12 +0100
+Subject: [PATCH] Own redstone calculation for fast tick areas
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+diff --git a/alternate/current/wire/WireHandler.java b/alternate/current/wire/WireHandler.java
+index 53042cb494dc8c5f44b39a96bcc98ec8e89cfdb8..a0f6a13d32a7cdf07313c8e83d463cf19bddf11c 100644
+--- a/alternate/current/wire/WireHandler.java
++++ b/alternate/current/wire/WireHandler.java
+@@ -495,6 +495,13 @@ public class WireHandler {
+         return neighbor;
+     }
+ 
++    // Halcyon start - faster redstone
++    /** While it is, a wire may have another power here than in the world. */
++    public boolean hlcyIsUpdating() {
++        return updating;
++    }
++    // Halcyon end - faster redstone
++
+     /**
+      * This method should be called whenever a wire receives a block update.
+      */
+@@ -1176,6 +1183,8 @@ public class WireHandler {
+     private void updateBlock(Node node, BlockPos neighborPos, Block neighborBlock) {
+         // redstone wire is the only block that uses the neighborChanged orientation
+         // so leaving it as null should not be an issue
++        if (level.hlcyRedstone != null) level.hlcyRedstone.updateAtOnce(node.pos, neighborBlock); // Halcyon - faster redstone
++        else // Halcyon - faster redstone
+         neighborUpdater.neighborChanged(node.pos, neighborBlock, null);
+     }
+ 
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/ChunkEntitySlices.java b/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/ChunkEntitySlices.java
+index ed07784466dca16cf7f0b184d1387c656aaee100..7ef579a8ad3ea4454a0f1e1e06fdec6c4ab6d32f 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/ChunkEntitySlices.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/ChunkEntitySlices.java
+@@ -213,6 +213,21 @@ public final class ChunkEntitySlices {
+         return collectedEntities;
+     }
+ 
++    // Halcyon start - faster pistons
++    boolean hlcyNothingBetween(final int minSection, final int maxSection) {
++        if (this.allEntities.count == 0) {
++            return true;
++        }
++        final int last = Mth.clamp(maxSection, this.minSection, this.maxSection);
++        for (int section = Mth.clamp(minSection, this.minSection, this.maxSection); section <= last; ++section) {
++            if (this.allEntities.entitiesBySection[section - this.minSection] != null) {
++                return false;
++            }
++        }
++        return true;
++    }
++    // Halcyon end - faster pistons
++
+     public boolean isEmpty() {
+         return this.entities.size() == 0;
+     }
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/EntityLookup.java b/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/EntityLookup.java
+index ea4e40c7b7d523d5b0ebcf65e02e3ad9a1f5f179..2775c2ac89e98d640c559f37442c53289f6bf330 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/EntityLookup.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/level/entity/EntityLookup.java
+@@ -871,6 +871,20 @@ public abstract class EntityLookup implements LevelEntityGetter<Entity> {
+         this.removeChunk(chunkX, chunkZ);
+     }
+ 
++    // Halcyon start - faster pistons: false if getEntities might find something in a box that starts at most 3 blocks before this one and ends at most 4 after it
++    public boolean hlcyNothingAround(final int x, final int y, final int z) {
++        for (int chunkZ = z - 5 >> 4; chunkZ <= z + 6 >> 4; ++chunkZ) {
++            for (int chunkX = x - 5 >> 4; chunkX <= x + 6 >> 4; ++chunkX) {
++                final ChunkEntitySlices slices = this.getChunk(chunkX, chunkZ);
++                if (slices != null && !slices.hlcyNothingBetween(y - 5 >> 4, y + 6 >> 4)) {
++                    return false;
++                }
++            }
++        }
++        return true;
++    }
++    // Halcyon end - faster pistons
++
+     public ChunkEntitySlices getChunk(final int chunkX, final int chunkZ) {
+         final ChunkSlicesRegion region = this.getRegion(chunkX >> REGION_SHIFT, chunkZ >> REGION_SHIFT);
+         if (region == null) {
+diff --git a/net/minecraft/server/MinecraftServer.java b/net/minecraft/server/MinecraftServer.java
+index a3c1c5babcfb4ebed0c884ab4b2f26459ae60230..301103022fcd8dc42934d5fbe49dd5e1bae5286b 100644
+--- a/net/minecraft/server/MinecraftServer.java
++++ b/net/minecraft/server/MinecraftServer.java
+@@ -1495,6 +1495,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+         if (!this.hlcyAreaSlice) return;
+         this.hlcyAreaSlice = false;
+         for (ServerLevel level : this.getAllLevels()) {
++            level.hlcyShareMoving(); // Halcyon - faster redstone
+             level.getChunkSource().getLightEngine().hlcyQueueChangedBlocks();
+         }
+         for (HlcyPacketWait wait : this.hlcyPacketWaits.values()) {
+diff --git a/net/minecraft/server/level/HlcyRedstone.java b/net/minecraft/server/level/HlcyRedstone.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..1767ca29dc988182b714a7d41ae3fb8f069d8794
+--- /dev/null
++++ b/net/minecraft/server/level/HlcyRedstone.java
+@@ -0,0 +1,1370 @@
++package net.minecraft.server.level;
++
++import com.mojang.logging.LogUtils;
++import java.util.Arrays;
++import java.util.Collections;
++import java.util.List;
++import javax.annotation.Nullable;
++import net.minecraft.core.BlockPos;
++import net.minecraft.core.Direction;
++import net.minecraft.core.SectionPos;
++import net.minecraft.sounds.SoundEvents;
++import net.minecraft.sounds.SoundSource;
++import net.minecraft.world.level.Level;
++import net.minecraft.world.level.ServerExplosion;
++import net.minecraft.world.level.block.BaseRailBlock;
++import net.minecraft.world.level.block.Block;
++import net.minecraft.world.level.block.Blocks;
++import net.minecraft.world.level.block.ObserverBlock;
++import net.minecraft.world.level.block.entity.BlockEntity;
++import net.minecraft.world.level.block.entity.BlockEntityType;
++import net.minecraft.world.level.block.entity.TickingBlockEntity;
++import net.minecraft.world.level.block.piston.MovingPistonBlock;
++import net.minecraft.world.level.block.piston.PistonBaseBlock;
++import net.minecraft.world.level.block.piston.PistonHeadBlock;
++import net.minecraft.world.level.block.piston.PistonMovingBlockEntity;
++import net.minecraft.world.level.block.state.BlockState;
++import net.minecraft.world.level.block.state.properties.BlockStateProperties;
++import net.minecraft.world.level.block.state.properties.PistonType;
++import net.minecraft.world.level.border.WorldBorder;
++import net.minecraft.world.level.chunk.LevelChunk;
++import net.minecraft.world.level.chunk.LevelChunkSection;
++import net.minecraft.world.level.chunk.status.ChunkStatus;
++import net.minecraft.world.level.gameevent.GameEvent;
++import net.minecraft.world.level.material.PushReaction;
++import net.minecraft.world.level.redstone.NeighborUpdater;
++import org.bukkit.craftbukkit.HlcyStoplag;
++import org.bukkit.craftbukkit.block.CraftBlock;
++import org.bukkit.craftbukkit.event.CraftBlockPhysicsEvent;
++import org.bukkit.event.HandlerList;
++import org.bukkit.event.block.BlockPhysicsEvent;
++import org.bukkit.event.block.BlockPistonEvent;
++import org.bukkit.event.block.BlockPistonExtendEvent;
++import org.bukkit.event.block.BlockPistonRetractEvent;
++import org.bukkit.plugin.RegisteredListener;
++import org.slf4j.Logger;
++
++// Halcyon - faster redstone: calculates observers, pistons, blocks in motion and resting wires of a tick area that runs so fast that its packets are batched
++// (Level.hlcyBatching). It works on the block arrays of the chunk sections themselves (LevelChunkSection.hlcyStates), so there is no copy that could
++// differ from the world. Whatever it does not know runs through the normal code on the same blocks. Each method takes the steps of the normal one
++// that is named above it, in the same order: block changes, updates, scheduled ticks, block events, plugin events and random numbers stay the same.
++// A place is a "cell": number of its page (a chunk section) << 12 | index in the section. Directions are the ordinals of Direction.
++public final class HlcyRedstone {
++    private static final Logger LOGGER = LogUtils.getLogger();
++    private static final Direction[] DIRECTIONS = Direction.values();
++    private static final int[] NEIGHBOR_ORDER = ordinals(NeighborUpdater.UPDATE_ORDER);
++    private static final int[] SHAPE_ORDER = ordinals(net.minecraft.world.level.block.state.BlockBehaviour.UPDATE_SHAPE_ORDER);
++    private static final int DOWN = 0, UP = 1, NORTH = 2, WEST = 4;
++    private static final int[] STEP = {-256, 256, -16, 16, -1, 1}; // to the index of a neighbor, if it is in the same section
++    private static final BlockState AIR = Blocks.AIR.defaultBlockState();
++    private static final RegisteredListener[] NO_LISTENERS = {};
++    private static final BlockState[] ONLY_VOID = new BlockState[4096];
++    private static final int[] VOID_FLAGS = new int[4096];
++    private static final BlockState[] STATES = new BlockState[Block.BLOCK_STATE_REGISTRY.size()]; // by BlockState.hlcyId
++    private static final BlockState[] MOVED = new BlockState[6], MOVING_BASE = new BlockState[12], HEAD = new BlockState[12]; // facing, + 6 if sticky
++
++    static {
++        Arrays.fill(ONLY_VOID, Blocks.VOID_AIR.defaultBlockState());
++        Arrays.fill(VOID_FLAGS, Blocks.VOID_AIR.defaultBlockState().hlcyFlags);
++        for (BlockState state : Block.BLOCK_STATE_REGISTRY) STATES[state.hlcyId] = state;
++        for (Direction facing : DIRECTIONS) {
++            MOVED[facing.ordinal()] = Blocks.MOVING_PISTON.defaultBlockState().setValue(MovingPistonBlock.FACING, facing);
++            for (PistonType type : PistonType.values()) {
++                int i = facing.ordinal() + (type == PistonType.STICKY ? 6 : 0);
++                MOVING_BASE[i] = Blocks.MOVING_PISTON.defaultBlockState().setValue(MovingPistonBlock.FACING, facing).setValue(MovingPistonBlock.TYPE, type);
++                HEAD[i] = Blocks.PISTON_HEAD.defaultBlockState().setValue(PistonHeadBlock.FACING, facing).setValue(PistonHeadBlock.TYPE, type);
++            }
++        }
++    }
++
++    private static int[] ordinals(Direction[] directions) {
++        return Arrays.stream(directions).mapToInt(Direction::ordinal).toArray();
++    }
++
++    private final ServerLevel level;
++    private final HlcyTickArea area;
++    private final int maxUpdates;
++
++    HlcyRedstone(ServerLevel level, HlcyTickArea area, int maxUpdates) {
++        this.level = level;
++        this.area = area;
++        this.maxUpdates = maxUpdates;
++    }
++
++    // ---- the blocks ----
++
++    private static final class Page {
++        final int slot, x, y, z; // number, lowest corner
++        final @Nullable LevelChunk chunk; // null below and above the world
++        final LevelChunkSection[] sections;
++        final int section;
++        LevelChunkSection in;
++        BlockState[] states;
++        int[] flags; // BlockState.hlcyFlags of each: most questions end there, without looking into the state
++        final long[] light = new long[64]; // one bit for each block whose light already waits to be calculated
++        int lightFrom;
++        final Page[] next = new Page[6];
++        private final BlockPos[] places = new BlockPos[4096];
++        Mover[] movers = NO_MOVERS; // by index, has a place for each once there was one
++
++        Page(int slot, int x, int y, int z, @Nullable LevelChunk chunk, int section) {
++            this.slot = slot;
++            this.x = x;
++            this.y = y;
++            this.z = z;
++            this.chunk = chunk;
++            this.section = section;
++            this.sections = chunk == null ? null : chunk.getSections();
++            this.states = ONLY_VOID;
++            this.flags = VOID_FLAGS;
++            if (chunk != null) this.useSection();
++        }
++
++        // FAWE replaces sections on its own threads
++        void useSection() {
++            this.in = this.sections[this.section];
++            this.states = this.in.hlcyArray();
++            this.flags = this.in.hlcyFlags();
++        }
++
++        BlockPos pos(int index) {
++            BlockPos pos = this.places[index];
++            if (pos == null) this.places[index] = pos = new BlockPos(this.x + (index & 15), this.y + (index >> 8), this.z + (index >> 4 & 15));
++            return pos;
++        }
++    }
++
++    private Page[] pages = new Page[64];
++    private int pageCount;
++    private final Page[] near = new Page[4096]; // by the lowest 4 bits of each section coordinate
++    private final it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<Page> pageAt = new it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<>();
++    private boolean chunkGone;
++
++    // Whether the engine can do this area tick
++    boolean begin() {
++        ServerLevel level = this.level;
++        if (level.captureBlockStates || level.captureTreeGeneration || level.populating || org.bukkit.craftbukkit.HlcyBlockRecorder.active || level.isDebug()
++            || level.enabledFeatures().contains(net.minecraft.world.flag.FeatureFlags.REDSTONE_EXPERIMENTS)) return false;
++        io.papermc.paper.configuration.GlobalConfiguration.UnsupportedSettings unsupported = io.papermc.paper.configuration.GlobalConfiguration.get().unsupportedSettings;
++        if (unsupported.allowPermanentBlockBreakExploits || unsupported.allowPistonDuplication) return false;
++        if (this.chunkGone) this.forgetPages();
++        for (int i = 0; i < this.pageCount; i++) {
++            Page page = this.pages[i];
++            if (page.chunk != null && page.sections[page.section] != page.in) page.useSection();
++        }
++        this.wires = level.paperConfig().misc.redstoneImplementation == io.papermc.paper.configuration.WorldConfiguration.Misc.RedstoneImplementation.ALTERNATE_CURRENT ? level.getWireHandler() : null;
++        return true;
++    }
++
++    // This chunk was loaded or is about to unload
++    void chunkChanged(int chunkX, int chunkZ) {
++        for (int i = 0; i < this.pageCount; i++) this.chunkGone |= this.pages[i].x >> 4 == chunkX && this.pages[i].z >> 4 == chunkZ;
++    }
++
++    private void forgetPages() {
++        this.shareMoving();
++        Arrays.fill(this.pages, null);
++        this.pageCount = 0;
++        Arrays.fill(this.near, null);
++        this.pageAt.clear();
++        this.chunkGone = false;
++    }
++
++    private Page page(int sectionX, int sectionY, int sectionZ) {
++        int slot = (sectionX & 15) << 8 | (sectionZ & 15) << 4 | sectionY & 15;
++        Page page = this.near[slot];
++        if (page != null && page.x == sectionX << 4 && page.y == sectionY << 4 && page.z == sectionZ << 4) return page;
++        long key = SectionPos.asLong(sectionX, sectionY, sectionZ);
++        page = this.pageAt.get(key);
++        if (page == null) {
++            LevelChunk chunk = this.level.isOutsideBuildHeight(sectionY << 4) ? null : (LevelChunk) this.level.getChunkSource().getChunk(sectionX, sectionZ, ChunkStatus.FULL, true);
++            if (this.pageCount == this.pages.length) this.pages = Arrays.copyOf(this.pages, this.pageCount * 2);
++            page = new Page(this.pageCount, sectionX << 4, sectionY << 4, sectionZ << 4, chunk, chunk == null ? -1 : chunk.getSectionIndexFromSectionY(sectionY));
++            this.pages[this.pageCount++] = page;
++            this.pageAt.put(key, page);
++        }
++        this.near[slot] = page;
++        return page;
++    }
++
++    private Page nextPage(Page page, int direction) {
++        Direction step = DIRECTIONS[direction];
++        return page.next[direction] = this.page((page.x >> 4) + step.getStepX(), (page.y >> 4) + step.getStepY(), (page.z >> 4) + step.getStepZ());
++    }
++
++    private int cell(BlockPos pos) {
++        int x = pos.getX(), y = pos.getY(), z = pos.getZ();
++        return this.page(x >> 4, y >> 4, z >> 4).slot << 12 | (y & 15) << 8 | (z & 15) << 4 | x & 15;
++    }
++
++    private BlockPos pos(int cell) {
++        return this.pages[cell >>> 12].pos(cell & 4095);
++    }
++
++    private BlockState state(int cell) {
++        return this.pages[cell >>> 12].states[cell & 4095];
++    }
++
++    private int flags(int cell) {
++        return this.pages[cell >>> 12].flags[cell & 4095];
++    }
++
++    private int neighbor(int cell, int direction) {
++        int shift = 8 - ((direction & 6) << 1);
++        int up = direction & 1;
++        if ((cell >> shift & 15) != up * 15) return cell + ((up << 1) - 1 << shift);
++        Page page = this.pages[cell >>> 12];
++        Page next = page.next[direction];
++        if (next == null) next = this.nextPage(page, direction);
++        return next.slot << 12 | (cell & 4095 ^ 15 << shift);
++    }
++
++    // Whether all blocks up to this far away are in the same section, for the ones above another distance
++    private static boolean isInside(int index, int around, int above) {
++        int x = index & 15, y = index >> 8, z = index >> 4 & 15, last = 15 - around;
++        return (x - around | last - x | z - around | last - z | y - around | 15 - above - y) >= 0;
++    }
++
++    // ---- changing a block ----
++
++    public boolean set(BlockPos pos, BlockState state, int flags, int limit) {
++        return this.set(this.cell(pos), state, flags, limit);
++    }
++
++    // Level.setBlock
++    private boolean set(int cell, BlockState state, int flags, int limit) {
++        Page page = this.pages[cell >>> 12];
++        LevelChunk chunk = page.chunk;
++        if (chunk == null) return false;
++        ServerLevel level = this.level;
++        int index = cell & 4095;
++        BlockPos pos = page.pos(index);
++        BlockState old = this.write(page, index, pos, state, flags);
++        level.chunkPacketBlockController.onBlockChange(level, pos, state, old, flags, limit);
++        if (old == null) return false;
++        if ((page.in.hasOnlyAir() ? AIR : page.states[index]) != state) return true;
++        try { // Level.notifyAndUpdatePhysics
++            if ((flags & 2) != 0 && chunk.getFullStatus() != null && chunk.getFullStatus().isOrAfter(FullChunkStatus.FULL)) level.sendBlockUpdated(pos, old, state, flags);
++            else level.getChunkSource().blockChanged(pos);
++
++            if ((flags & 1) != 0) {
++                this.updateNeighbors(cell, old.getBlock(), -1);
++                if ((state.hlcyFlags & BlockState.ANALOG) != 0) level.updateNeighbourForOutputSignal(pos, state.getBlock());
++            }
++
++            if ((flags & 16) == 0 && limit > 0) {
++                int next = flags & -34;
++                old.updateIndirectNeighbourShapes(level, pos, next, limit - 1);
++                if (!level.hasPhysicsEvent || !level.hlcyPhysicsCancelled(pos, state)) {
++                    this.updateShapes(cell, state, next, limit - 1);
++                    state.updateIndirectNeighbourShapes(level, pos, next, limit - 1);
++                }
++            }
++
++            level.updatePOIOnBlockStateChange(pos, old, state);
++        } catch (StackOverflowError error) {
++            Level.lastPhysicsProblem = pos;
++        }
++        return true;
++    }
++
++    private int vacated = -1; // where the next change goes, if it is known that no block entity is there
++
++    // LevelChunk.setBlockState
++    private @Nullable BlockState write(Page page, int index, BlockPos pos, BlockState state, int flags) {
++        int cell = page.slot << 12 | index;
++        boolean vacated = this.vacated == cell;
++        this.vacated = -1;
++        if (page.sections[page.section] != page.in) page.useSection();
++        LevelChunkSection section = page.in;
++        boolean onlyAir = section.hasOnlyAir();
++        if (onlyAir && state.isAir()) return null;
++        if (ServerExplosion.watching != null) ServerExplosion.beforeBlockChange();
++        BlockState old = section.setBlockState(index & 15, index >> 8, index >> 4 & 15, state);
++        if (old == state) return null;
++        ServerLevel level = this.level;
++        LevelChunk chunk = page.chunk;
++        if (section.hlcyUnwatch(index)) chunk.hlcyWakeHoppers(pos);
++        chunk.hlcyUpdateHeightmaps(index & 15, pos.getY(), index >> 4 & 15, state);
++        if (onlyAir != section.hasOnlyAir()) {
++            level.getChunkSource().getLightEngine().updateSectionStatus(pos, !onlyAir);
++            level.getChunkSource().onSectionEmptinessChanged(page.x >> 4, page.y >> 4, page.z >> 4, !onlyAir);
++        }
++        if (!old.hlcySameLight(state)) this.checkLight(page, index, pos);
++
++        Block block = state.getBlock();
++        boolean differs = old.getBlock() != block;
++        boolean moved = (flags & 64) != 0;
++        if (differs && !vacated && (old.hlcyFlags & BlockState.HAS_BLOCK_ENTITY) != 0) {
++            if ((flags & 256) == 0) {
++                BlockEntity blockEntity = level.getBlockEntity(pos);
++                if (blockEntity != null) blockEntity.preRemoveSideEffects(pos, old);
++            }
++            this.removeBlockEntity(cell);
++        }
++        if ((old.hlcyFlags & BlockState.ACTS_REMOVED) != 0 && (flags & 65) != 0 && (differs || block instanceof BaseRailBlock)) this.wasRemoved(cell, old, moved);
++        if (section.hlcyArray()[index].getBlock() != block) return null;
++        if ((flags & 512) == 0 && (state.hlcyFlags & BlockState.ACTS_PLACED) != 0) this.wasPlaced(cell, state, old, moved);
++        if ((state.hlcyFlags & BlockState.HAS_BLOCK_ENTITY) != 0) chunk.hlcyPlacedBlockEntity(pos, state);
++        chunk.markUnsaved();
++        return old;
++    }
++
++    // In a slice each block is handed over once
++    private void checkLight(Page page, int index, BlockPos pos) {
++        ThreadedLevelLightEngine lightEngine = this.level.getChunkSource().getLightEngine();
++        if (this.level.getServer().hlcyInAreaSlice()) {
++            if (page.lightFrom != lightEngine.hlcyQueued) {
++                Arrays.fill(page.light, 0L);
++                page.lightFrom = lightEngine.hlcyQueued;
++            }
++            if ((page.light[index >> 6] >> index & 1L) != 0L) return;
++            page.light[index >> 6] |= 1L << index;
++        }
++        lightEngine.checkBlock(pos);
++    }
++
++    // BlockState.affectNeighborsAfterRemoval
++    private void wasRemoved(int cell, BlockState state, boolean moved) {
++        if (state.hlcyCore == BlockState.OBSERVER) {
++            if ((state.hlcyFlags & BlockState.POWERED) != 0 && this.level.getBlockTicks().hasScheduledTick(this.pos(cell), state.getBlock())) this.updateFront(cell, state);
++        } else if (state.hlcyCore == BlockState.HEAD) {
++            int base = this.neighbor(cell, state.hlcyFacing.ordinal() ^ 1);
++            if (this.state(base) == state.hlcyOther) this.level.destroyBlock(this.pos(base), true);
++        } else {
++            state.affectNeighborsAfterRemoval(this.level, this.pos(cell), moved);
++        }
++    }
++
++    // BlockState.onPlace
++    private void wasPlaced(int cell, BlockState state, BlockState old, boolean moved) {
++        if (state.hlcyCore == BlockState.PISTON) {
++            if (old.getBlock() != state.getBlock() && this.pages[cell >>> 12].chunk.getBlockEntity(this.pos(cell)) == null) this.checkPiston(cell, state);
++        } else if (state.hlcyCore == BlockState.OBSERVER) {
++            if (old.getBlock() != state.getBlock() && (state.hlcyFlags & BlockState.POWERED) != 0 && !this.level.getBlockTicks().hasScheduledTick(this.pos(cell), state.getBlock())) {
++                this.set(cell, state.hlcyOther, 18, 512);
++                this.updateFront(cell, state);
++            }
++        } else {
++            state.onPlace(this.level, this.pos(cell), old, moved);
++        }
++    }
++
++    // Level.removeBlock
++    private void remove(int cell) {
++        this.set(cell, this.state(cell).getFluidState().createLegacyBlock(), 3, 512);
++    }
++
++    // ---- updates ----
++    // The steps and the order of CollectingNeighborUpdater, with an update as six numbers: kind | next index << 3 | skipped direction << 6, cell, state,
++    // flags or state of the source block, limit, cell of the neighbor
++
++    private static final int UPDATE = 6;
++    private static final int SHAPE = 0, SHAPES = 1, NEIGHBOR = 2, NEIGHBORS = 3, GIVEN = 4; // GIVEN: a neighbor update with a given state
++    private int[] waiting = new int[UPDATE * 64];
++    private int[] added = new int[UPDATE * 64];
++    private int waitingSize, addedSize;
++    private int count;
++
++    private void clearUpdates() {
++        this.waitingSize = this.addedSize = this.count = 0;
++    }
++
++    // CollectingNeighborUpdater.addAndRun, for updates that find others at work or do not start at once
++    private void add(int kind, int cell, int state, int flags, int limit, int other) {
++        boolean first = this.count == 0;
++        boolean full = this.maxUpdates >= 0 && this.count >= this.maxUpdates;
++        this.count++;
++        if (!full) {
++            this.append(kind, cell, state, flags, limit, other);
++        } else if (this.count - 1 == this.maxUpdates) {
++            LOGGER.error("Too many chained neighbor updates. Skipping the rest. First skipped position: " + this.pos(cell).toShortString());
++        }
++        if (first) this.runUpdates();
++    }
++
++    private void append(int kind, int cell, int state, int flags, int limit, int other) {
++        int at = this.addedSize;
++        if (at == this.added.length) this.added = Arrays.copyOf(this.added, at * 2);
++        int[] added = this.added;
++        added[at] = kind;
++        added[at + 1] = cell;
++        added[at + 2] = state;
++        added[at + 3] = flags;
++        added[at + 4] = limit;
++        added[at + 5] = other;
++        this.addedSize = at + UPDATE;
++    }
++
++    // Whether an update may run at once, without being added
++    private boolean startNow() {
++        if (this.count != 0 || this.maxUpdates == 0) return false;
++        this.count = 1;
++        return true;
++    }
++
++    private void runAdded() {
++        if (this.addedSize == 0) this.count = 0;
++        else this.runUpdates();
++    }
++
++    private void runUpdates() {
++        try {
++            while (this.waitingSize > 0 || this.addedSize > 0) {
++                int size = this.waitingSize + this.addedSize;
++                if (size > this.waiting.length) this.waiting = Arrays.copyOf(this.waiting, size * 2);
++                for (int from = this.addedSize - UPDATE; from >= 0; from -= UPDATE) {
++                    System.arraycopy(this.added, from, this.waiting, this.waitingSize, UPDATE);
++                    this.waitingSize += UPDATE;
++                }
++                this.addedSize = 0;
++                int top = this.waitingSize - UPDATE;
++                while (this.addedSize == 0) {
++                    if (!this.runNext(top)) {
++                        this.waitingSize = top;
++                        break;
++                    }
++                }
++            }
++        } finally {
++            this.clearUpdates();
++        }
++    }
++
++    private boolean runNext(int at) {
++        int[] update = this.waiting;
++        int kind = update[at], cell = update[at + 1], state = update[at + 2], flags = update[at + 3], limit = update[at + 4];
++        int next = kind >> 3 & 7;
++        switch (kind & 7) {
++            case SHAPE -> this.reactToShape(cell, this.state(cell), kind >> 6 & 7, update[at + 5], STATES[state], flags, limit);
++            case NEIGHBOR -> this.reactToNeighbor(cell, STATES[flags].getBlock(), -1);
++            case GIVEN -> NeighborUpdater.executeUpdate(this.level, STATES[state], this.pos(cell), STATES[flags].getBlock(), null, limit != 0);
++            case SHAPES -> {
++                next = this.nextShape(cell, next);
++                if (next == 6) return false;
++                int direction = SHAPE_ORDER[next++];
++                update[at] = SHAPES | next << 3;
++                int other = this.neighbor(cell, direction);
++                this.reactToShape(other, this.state(other), direction ^ 1, cell, STATES[state], flags, limit);
++                return next < 6;
++            }
++            case NEIGHBORS -> {
++                next = this.updateNeighbors(cell, STATES[flags].getBlock(), kind >> 6 & 7, next);
++                update[at] = kind & ~(7 << 3) | next << 3;
++                return next < 6;
++            }
++        }
++        return false;
++    }
++
++    // Goes through the neighbors until something was added. Returns where to go on, 6 at the end
++    private int updateNeighbors(int cell, Block block, int skipped, int next) {
++        Page page = this.pages[cell >>> 12];
++        int index = cell & 4095;
++        boolean inside = isInside(index, 1, 1), quiet = inside && this.isQuiet(page);
++        while (next < 6) {
++            int direction = NEIGHBOR_ORDER[next++];
++            if (next < 6 && NEIGHBOR_ORDER[next] == skipped) next++;
++            if (quiet && (page.flags[index + STEP[direction]] & BlockState.IGNORES_NEIGHBORS) != 0) continue;
++            this.reactToNeighbor(this.neighbor(cell, direction), block, cell);
++            if (this.addedSize != 0) break;
++            quiet = inside && this.isQuiet(page);
++        }
++        return next;
++    }
++
++    // Whether nobody listens to a BlockPhysicsEvent of the blocks in this section
++    private boolean isQuiet(Page page) {
++        return HlcyStoplag.nobodyIn(BlockPhysicsEvent.getHandlerList(), page.x, page.y, page.z);
++    }
++
++    // updateNeighborsAtExceptFromFacing, skipped: -1 for none
++    void updateNeighbors(int cell, Block block, int skipped) {
++        int skip = skipped < 0 ? 7 : skipped;
++        int next = NEIGHBOR_ORDER[0] == skip ? 1 : 0;
++        if (this.startNow()) {
++            try {
++                next = this.updateNeighbors(cell, block, skip, next);
++                if (next < 6) this.goOnLater(NEIGHBORS | next << 3 | skip << 6, cell, block); // after the updates that were added
++            } catch (Throwable throwable) {
++                this.clearUpdates();
++                throw throwable;
++            }
++            this.runAdded();
++            return;
++        }
++        this.add(NEIGHBORS | next << 3 | skip << 6, cell, 0, block.defaultBlockState().hlcyId, 0, 0);
++    }
++
++    private void goOnLater(int kind, int cell, Block block) {
++        int at = this.waitingSize;
++        if (at + UPDATE > this.waiting.length) this.waiting = Arrays.copyOf(this.waiting, at * 2);
++        this.waiting[at] = kind;
++        this.waiting[at + 1] = cell;
++        this.waiting[at + 3] = block.defaultBlockState().hlcyId;
++        this.waitingSize = at + UPDATE;
++    }
++
++    private void updateNeighbor(int cell, Block block) {
++        if (this.startNow()) {
++            try {
++                this.reactToNeighbor(cell, block, -1);
++            } catch (Throwable throwable) {
++                this.clearUpdates();
++                throw throwable;
++            }
++            this.runAdded();
++            return;
++        }
++        this.add(NEIGHBOR, cell, 0, block.defaultBlockState().hlcyId, 0, 0);
++    }
++
++    // the first neighbor from this one on that may react
++    private int nextShape(int cell, int next) {
++        int index = cell & 4095;
++        if (isInside(index, 1, 1)) {
++            int[] flags = this.pages[cell >>> 12].flags;
++            for (; next < 6; next++) {
++                int direction = SHAPE_ORDER[next];
++                if ((flags[index + STEP[direction]] >> BlockState.SHAPES + (direction ^ 1) & 1) != 0) break;
++            }
++            return next;
++        }
++        for (; next < 6; next++) {
++            int direction = SHAPE_ORDER[next];
++            if ((this.flags(this.neighbor(cell, direction)) >> BlockState.SHAPES + (direction ^ 1) & 1) != 0) break;
++        }
++        return next;
++    }
++
++    // CollectingNeighborUpdater.shapeUpdates
++    private void updateShapes(int cell, BlockState state, int flags, int limit) {
++        if (this.count == 0 && this.maxUpdates != 0) {
++            for (int next = this.nextShape(cell, 0); next < 6; next = this.nextShape(cell, next + 1)) {
++                int direction = SHAPE_ORDER[next];
++                this.updateShape(this.neighbor(cell, direction), direction ^ 1, cell, state, flags, limit);
++            }
++        } else if (this.maxUpdates < 0 || this.count + 6 <= this.maxUpdates) {
++            this.count += 6;
++            this.append(SHAPES, cell, state.hlcyId, flags, limit, 0);
++        } else { // the limit is reached within these
++            for (int direction : SHAPE_ORDER) this.updateShape(this.neighbor(cell, direction), direction ^ 1, cell, state, flags, limit);
++        }
++    }
++
++    private void updateShape(int cell, int direction, int other, BlockState otherState, int flags, int limit) {
++        if (this.startNow()) {
++            try {
++                this.reactToShape(cell, this.state(cell), direction, other, otherState, flags, limit);
++            } catch (Throwable throwable) {
++                this.clearUpdates();
++                throw throwable;
++            }
++            this.runAdded();
++            return;
++        }
++        this.add(SHAPE | direction << 6, cell, otherState.hlcyId, flags, limit, other);
++    }
++
++    // NeighborUpdater.executeShapeUpdate
++    private void reactToShape(int cell, BlockState state, int direction, int other, BlockState otherState, int flags, int limit) {
++        if ((state.hlcyFlags >> BlockState.SHAPES + direction & 1) == 0) return;
++        if (state.hlcyCore == BlockState.OBSERVER) {
++            this.level.hlcyScheduleNew(this.pos(cell), state.getBlock(), 2);
++        } else if (state.hlcyCore == BlockState.HEAD) {
++            if (!this.hasBase(cell, state)) Block.updateOrDestroy(state, AIR, this.level, this.pos(cell), flags, limit);
++        } else if (state.hlcyCore != BlockState.WIRE || !this.keepsShape(cell, state, direction, other, otherState)) {
++            NeighborUpdater.executeShapeUpdate(this.level, state, DIRECTIONS[direction], this.pos(cell), this.pos(other), otherState, flags, limit);
++        }
++    }
++
++    // The listeners to ask about the block in this cell
++    private RegisteredListener[] listeners(HandlerList handlers, int cell) {
++        Page page = this.pages[cell >>> 12];
++        return HlcyStoplag.listeners(handlers, page.x + (cell & 15), page.y + (cell >> 8 & 15), page.z + (cell >> 4 & 15));
++    }
++
++    // NeighborUpdater.executeUpdate; source: for the event, -1 for the block itself
++    private void reactToNeighbor(int cell, Block block, int source) {
++        RegisteredListener[] listeners = this.listeners(BlockPhysicsEvent.getHandlerList(), cell);
++        if (listeners.length == 0 && (this.flags(cell) & BlockState.IGNORES_NEIGHBORS) != 0) return;
++        BlockState state = this.state(cell);
++        if (listeners.length > 0) {
++            CraftBlock at = CraftBlock.at(this.level, this.pos(cell));
++            if (NeighborUpdater.hlcyCancelled(this.level, new CraftBlockPhysicsEvent(at, state, source < 0 ? at : CraftBlock.at(this.level, this.pos(source))), listeners)) return;
++        }
++        if ((state.hlcyFlags & BlockState.IGNORES_NEIGHBORS) != 0) return;
++        if (state.hlcyCore == BlockState.PISTON) {
++            this.checkPiston(cell, state);
++        } else if (state.hlcyCore == BlockState.HEAD) { // PistonHeadBlock.neighborChanged
++            if (this.hasBase(cell, state)) this.updateNeighbor(this.neighbor(cell, state.hlcyFacing.ordinal() ^ 1), block);
++        } else if (state.hlcyCore != BlockState.WIRE || !this.keepsPower(cell, state)) {
++            NeighborUpdater.executeUpdate(this.level, state, this.pos(cell), block, null, false, NO_LISTENERS, null);
++        }
++    }
++
++    // ---- the methods of CollectingNeighborUpdater, for the normal code ----
++
++    public void shapeUpdate(Direction direction, BlockState state, BlockPos pos, BlockPos neighborPos, int flags, int limit) {
++        this.updateShape(this.cell(pos), direction.ordinal(), this.cell(neighborPos), state, flags, limit);
++    }
++
++    public void shapeUpdates(BlockState state, BlockPos pos, int flags, int limit) {
++        this.updateShapes(this.cell(pos), state, flags, limit);
++    }
++
++    public void neighborChanged(BlockPos pos, Block block) {
++        this.updateNeighbor(this.cell(pos), block);
++    }
++
++    // InstantNeighborUpdater.neighborChanged
++    public void updateAtOnce(BlockPos pos, Block block) {
++        this.reactToNeighbor(this.cell(pos), block, -1);
++    }
++
++    public void neighborChanged(BlockState state, BlockPos pos, Block block, boolean movedByPiston) {
++        this.add(GIVEN, this.cell(pos), state.hlcyId, block.defaultBlockState().hlcyId, movedByPiston ? 1 : 0, 0);
++    }
++
++    public void updateNeighborsAtExceptFromFacing(BlockPos pos, Block block, @Nullable Direction facing) {
++        this.updateNeighbors(this.cell(pos), block, facing == null ? -1 : facing.ordinal());
++    }
++
++    // ---- power ----
++
++    // SignalGetter.hasSignal: whether the block in this cell powers one next to it, from which it lies in this direction
++    private boolean powers(int cell, int direction) {
++        int flags = this.flags(cell);
++        if ((flags >> BlockState.WEAK_SIGNALS + direction & 1) != 0) return true;
++        if ((flags & (BlockState.ASK_SIGNAL | BlockState.CONDUCTOR | BlockState.ASK_CONDUCTOR)) == 0) return false;
++        if ((flags & BlockState.ASK_SIGNAL) != 0) {
++            BlockState state = this.state(cell);
++            if (this.isKnownWire(state) ? this.wirePowers(cell, state, direction) : state.getSignal(this.level, this.pos(cell), DIRECTIONS[direction]) > 0) return true;
++        }
++        if (!this.conducts(cell)) return false;
++        for (int direct = 0; direct < 6; direct++) { // getDirectSignalTo
++            int next = this.neighbor(cell, direct), nextFlags = this.flags(next);
++            if ((nextFlags >> BlockState.DIRECT_SIGNALS + direct & 1) != 0) return true;
++            if ((nextFlags & BlockState.ASK_SIGNAL) == 0) continue;
++            BlockState state = this.state(next);
++            if (this.isKnownWire(state) ? this.wirePowers(next, state, direct) : state.getDirectSignal(this.level, this.pos(next), DIRECTIONS[direct]) > 0) return true;
++        }
++        return false;
++    }
++
++    private boolean conducts(int cell) {
++        int flags = this.flags(cell);
++        return (flags & BlockState.ASK_CONDUCTOR) == 0 ? (flags & BlockState.CONDUCTOR) != 0 : this.state(cell).isRedstoneConductor(this.level, this.pos(cell));
++    }
++
++    // The same for a block that has everything around it in its own section
++    private boolean powersInside(Page page, int index, int direction) {
++        int flags = page.flags[index];
++        if ((flags >> BlockState.WEAK_SIGNALS + direction & 1) != 0) return true;
++        if ((flags & (BlockState.ASK_SIGNAL | BlockState.CONDUCTOR | BlockState.ASK_CONDUCTOR)) == 0) return false;
++        boolean ask = (flags & (BlockState.ASK_SIGNAL | BlockState.ASK_CONDUCTOR)) != 0;
++        if ((flags & BlockState.CONDUCTOR) != 0) {
++            for (int direct = 0; direct < 6; direct++) {
++                int nextFlags = page.flags[index + STEP[direct]];
++                if ((nextFlags >> BlockState.DIRECT_SIGNALS + direct & 1) != 0) return true;
++                ask |= (nextFlags & BlockState.ASK_SIGNAL) != 0;
++            }
++        }
++        return ask && this.powers(page.slot << 12 | index, direction);
++    }
++
++    // PistonBaseBlock.getNeighborSignal
++    private boolean isPowered(int piston, int facing) {
++        int index = piston & 4095;
++        if (isInside(index, 2, 3)) {
++            Page page = this.pages[piston >>> 12];
++            for (int direction = 0; direction < 6; direction++) {
++                if (direction != facing && this.powersInside(page, index + STEP[direction], direction)) return true;
++            }
++            for (int direction = UP; direction < 6; direction++) {
++                if (this.powersInside(page, index + STEP[UP] + STEP[direction], direction)) return true;
++            }
++            return false;
++        }
++        for (int direction = 0; direction < 6; direction++) {
++            if (direction != facing && this.powers(this.neighbor(piston, direction), direction)) return true;
++        }
++        // the piston itself never powers anything
++        int above = this.neighbor(piston, UP);
++        for (int direction = UP; direction < 6; direction++) {
++            if (this.powers(this.neighbor(above, direction), direction)) return true;
++        }
++        return false;
++    }
++
++    // ---- wires ----
++    // If nothing changes for one, that is known here. All else is up to the normal code
++
++    private static final int NO_SIDES = 0b10101010, SIDE = 1, NONE = 2; // BlockState.hlcySides without any connection; RedstoneSide.ordinal()
++    private @Nullable alternate.current.wire.WireHandler wires; // null if this world calculates its wires in another way
++
++    // With the other ways, wires do not power anything at times
++    private boolean isKnownWire(BlockState state) {
++        return state.hlcyCore == BlockState.WIRE && this.wires != null;
++    }
++
++    // Whether WireHandler.onWireUpdated does nothing, as the wire has the power it should have
++    private boolean keepsPower(int wire, BlockState state) {
++        if (this.wires == null || this.wires.hlcyIsUpdating()) return false;
++        int below = this.neighbor(wire, DOWN);
++        if (!this.holdsWire(below, this.state(below))) return false;
++        int power = 0;
++        for (int direction = 0; direction < 6; direction++) power = Math.max(power, this.powerForWire(this.neighbor(wire, direction), direction));
++        power = Math.min(power, 15);
++        int above = this.neighbor(wire, UP);
++        boolean open = !this.conducts(above);
++        for (int direction = NORTH; direction < 6; direction++) { // WireConnectionManager.set
++            int side = this.neighbor(wire, direction);
++            BlockState sideState = this.state(side);
++            BlockState other = sideState;
++            if (sideState.hlcyCore != BlockState.WIRE) {
++                boolean conducts = this.conducts(side);
++                if (conducts && !open) continue;
++                other = this.state(this.neighbor(side, conducts ? UP : DOWN));
++            }
++            power = Math.max(power, other.hlcyPower - 1);
++        }
++        return power == state.hlcyPower;
++    }
++
++    // WireHandler.getExternalPower, from the block in this cell, which lies in this direction from the wire
++    private int powerForWire(int cell, int direction) {
++        int flags = this.flags(cell), power = 0;
++        if ((flags & (BlockState.SIGNAL_SOURCE | BlockState.CONDUCTOR | BlockState.ASK_CONDUCTOR)) == 0) return 0;
++        BlockState state = this.state(cell);
++        if (state.hlcyCore == BlockState.WIRE) return 0;
++        if (this.conducts(cell)) {
++            for (int direct = 0; direct < 6; direct++) {
++                int next = this.neighbor(cell, direct), nextFlags = this.flags(next);
++                if ((nextFlags & BlockState.SIGNAL_SOURCE) == 0) continue;
++                BlockState nextState = this.state(next);
++                if (nextState.hlcyCore == BlockState.WIRE) continue;
++                power = Math.max(power, (nextFlags & BlockState.ASK_SIGNAL) == 0 ? (nextFlags >> BlockState.DIRECT_SIGNALS + direct & 1) * 15 : nextState.getDirectSignal(this.level, this.pos(next), DIRECTIONS[direct]));
++            }
++        }
++        if ((flags & BlockState.SIGNAL_SOURCE) != 0) {
++            power = Math.max(power, (flags & BlockState.ASK_SIGNAL) == 0 ? (flags >> BlockState.WEAK_SIGNALS + direction & 1) * 15 : state.getSignal(this.level, this.pos(cell), DIRECTIONS[direction]));
++        }
++        return power;
++    }
++
++    // RedStoneWireBlock.canSurviveOn
++    private boolean holdsWire(int cell, BlockState state) {
++        return state.isFaceSturdy(this.level, this.pos(cell), Direction.UP) || state.getBlock() == Blocks.HOPPER;
++    }
++
++    // Whether RedStoneWireBlock.updateShape returns the same state for a change in this direction
++    private boolean keepsShape(int wire, BlockState state, int direction, int other, BlockState otherState) {
++        if (direction == DOWN) return this.holdsWire(other, otherState);
++        int sides = state.hlcySides;
++        boolean open = this.isOpen(wire);
++        if (direction != UP) {
++            int side = this.connectingSide(wire, direction, open), known = sides >> (direction - NORTH) * 2 & 3;
++            if ((side == NONE) == (known == NONE) && (sides & NO_SIDES) != 0) return side == known;
++        }
++        // getConnectionState
++        int found = 0;
++        for (int i = 0; i < 4; i++) found |= this.connectingSide(wire, NORTH + i, open) << i * 2;
++        if (found == NO_SIDES && sides == NO_SIDES && direction == UP) return true;
++        boolean northSouth = (found & 0b1010) != 0b1010, westEast = (found & 0b10100000) != 0b10100000;
++        for (int i = 0; i < 4; i++) if ((found >> i * 2 & NONE) != 0 && !(i < 2 ? westEast : northSouth)) found ^= 3 << i * 2;
++        return found == sides;
++    }
++
++    // Whether wires may run up at the sides of this one
++    private boolean isOpen(int wire) {
++        BlockState above = this.state(this.neighbor(wire, UP));
++        int flags = above.hlcyFlags;
++        return (flags & BlockState.ASK_CONDUCTOR) == 0 ? (flags & BlockState.CONDUCTOR) == 0 : !above.isRedstoneConductor(this.level, this.pos(wire)); // with this place, as in the normal code
++    }
++
++    // RedStoneWireBlock.getConnectingSide
++    private int connectingSide(int wire, int direction, boolean open) {
++        int side = this.neighbor(wire, direction);
++        BlockState state = this.state(side);
++        if (open && this.state(this.neighbor(side, UP)).hlcyCore == BlockState.WIRE && (state.getBlock() instanceof net.minecraft.world.level.block.TrapDoorBlock || this.holdsWire(side, state))) {
++            return state.isFaceSturdy(this.level, this.pos(side), DIRECTIONS[direction ^ 1]) ? 0 : SIDE;
++        }
++        // shouldConnectTo
++        boolean connects = state.hlcyCore == BlockState.OBSERVER ? state.hlcyFacing.ordinal() == direction
++            : state.getBlock() == Blocks.REPEATER ? state.getValue(net.minecraft.world.level.block.RepeaterBlock.FACING).ordinal() >> 1 == direction >> 1
++            : (state.hlcyFlags & BlockState.SIGNAL_SOURCE) != 0;
++        return connects || !this.conducts(side) && this.state(this.neighbor(side, DOWN)).hlcyCore == BlockState.WIRE ? SIDE : NONE;
++    }
++
++    // RedStoneWireBlock.getSignal and getDirectSignal, for a block from which the wire lies in this direction
++    private boolean wirePowers(int wire, BlockState state, int direction) {
++        if (state.hlcyPower == 0 || direction == DOWN) return false;
++        if (direction == UP) return true;
++        boolean open = this.isOpen(wire);
++        if (this.connectingSide(wire, direction ^ 1, open) != NONE) return true;
++        int other = direction < WEST ? WEST : NORTH;
++        if (this.connectingSide(wire, other, open) != NONE || this.connectingSide(wire, other + 1, open) != NONE) return false;
++        return state.hlcySides != NO_SIDES || this.connectingSide(wire, direction, open) != NONE;
++    }
++
++    // ---- observers ----
++
++    // ServerLevel.tickBlock; false if it is no block for the engine
++    boolean tick(BlockPos pos, Block block) {
++        if (this.chunkGone) this.forgetPages();
++        int cell = this.cell(pos);
++        BlockState state = this.state(cell);
++        if (state.hlcyCore != BlockState.OBSERVER) return false;
++        if (state.getBlock() != block) return true;
++        // ObserverBlock.tick
++        boolean powered = (state.hlcyFlags & BlockState.POWERED) != 0;
++        if (ObserverBlock.hlcyRefused(this.level, pos, powered ? 15 : 0, powered ? 0 : 15)) return true;
++        this.set(cell, state.hlcyOther, 2, 512);
++        if (!powered) this.level.scheduleTick(this.pos(cell), block, 2);
++        this.updateFront(cell, state);
++        return true;
++    }
++
++    // ObserverBlock.updateNeighborsInFront
++    private void updateFront(int observer, BlockState state) {
++        int facing = state.hlcyFacing.ordinal();
++        int front = this.neighbor(observer, facing ^ 1);
++        this.updateNeighbor(front, state.getBlock());
++        this.updateNeighbors(front, state.getBlock(), facing);
++    }
++
++    // ---- pistons ----
++
++    // PistonHeadBlock.canSurvive
++    private boolean hasBase(int head, BlockState state) {
++        int facing = state.hlcyFacing.ordinal();
++        BlockState base = this.state(this.neighbor(head, facing ^ 1));
++        return base == state.hlcyOther || base == MOVING_BASE[facing] || base == MOVING_BASE[facing + 6];
++    }
++
++    // PistonBaseBlock.checkIfExtend
++    private void checkPiston(int cell, BlockState state) {
++        int facing = state.hlcyFacing.ordinal();
++        boolean powered = this.isPowered(cell, facing);
++        boolean extended = (state.hlcyFlags & BlockState.POWERED) != 0;
++        if (powered == extended) return;
++        BlockPos pos = this.pos(cell);
++        if (powered) {
++            if (!this.level.hlcyHasBlockEvent(pos, state.getBlock(), 0, facing) && this.resolve(cell, facing, true)) this.level.blockEvent(pos, state.getBlock(), 0, facing);
++            return;
++        }
++        int event = 1;
++        int far = this.neighbor(this.neighbor(cell, facing), facing);
++        BlockState farState = this.state(far);
++        PistonMovingBlockEntity moving = farState == MOVING_BASE[facing] || farState == MOVING_BASE[facing + 6] ? this.movingAt(far) : null;
++        if (moving != null && moving.isExtending() && (moving.getProgress(0.0F) < 0.5F || this.level.getGameTime() == moving.getLastTicked() || this.level.isHandlingTick())) event = 2;
++        this.level.blockEvent(pos, state.getBlock(), event, facing);
++    }
++
++    // The blocks of the last resolve, as in PistonStructureResolver
++    private static final int MAX_PUSH = net.minecraft.world.level.block.piston.PistonStructureResolver.MAX_PUSH_DEPTH;
++    private final int[] push = new int[MAX_PUSH];
++    private final BlockState[] pushStates = new BlockState[MAX_PUSH];
++    private int[] destroy = new int[16];
++    private int pushCount, destroyCount;
++    private int resolvedPiston, resolvedDirection; // direction in which the blocks move
++
++    // PistonStructureResolver.resolve
++    private boolean resolve(int piston, int facing, boolean extending) {
++        this.pushCount = this.destroyCount = 0;
++        this.resolvedPiston = piston;
++        this.resolvedDirection = extending ? facing : facing ^ 1;
++        int start = this.neighbor(piston, facing);
++        if (!extending) start = this.neighbor(start, facing);
++        BlockState state = this.state(start);
++        if (!this.isPushable(state, start, false, facing)) {
++            if (!extending || state.getPistonPushReaction() != PushReaction.DESTROY) return false;
++            this.addDestroyed(start);
++            return true;
++        }
++        if (!this.addLine(start, this.resolvedDirection)) return false;
++        for (int i = 0; i < this.pushCount; i++) {
++            if (isSticky(this.pushStates[i]) && !this.addBranches(this.push[i], this.pushStates[i])) return false;
++        }
++        return true;
++    }
++
++    // PistonBaseBlock.hlcyIsPushable, in the direction of the last resolve
++    private boolean isPushable(BlockState state, int cell, boolean allowDestroy, int facing) {
++        ServerLevel level = this.level;
++        Page page = this.pages[cell >>> 12];
++        int x = page.x + (cell & 15), y = page.y + (cell >> 8 & 15), z = page.z + (cell >> 4 & 15);
++        Direction direction = DIRECTIONS[this.resolvedDirection];
++        WorldBorder border = level.getWorldBorder();
++        if (page.chunk == null || !border.isWithinBounds((double) x, (double) z) || !border.isWithinBounds((double) (x + direction.getStepX()), (double) (z + direction.getStepZ()))) return false;
++        byte push = state.hlcyPush;
++        if (push == BlockState.PUSH_AIR) return true;
++        if (push == BlockState.PUSH_NEVER || push == BlockState.PUSH_UNBREAKABLE) return false;
++        if (this.resolvedDirection == DOWN && y == level.getMinY() || this.resolvedDirection == UP && y == level.getMaxY()) return false;
++        if (push == BlockState.PUSH_DESTROY) return allowDestroy;
++        return push != BlockState.PUSH_ONLY || this.resolvedDirection == facing;
++    }
++
++    private static boolean isSticky(BlockState state) {
++        return state.getBlock() == Blocks.SLIME_BLOCK || state.getBlock() == Blocks.HONEY_BLOCK;
++    }
++
++    private static boolean stick(BlockState state1, BlockState state2) {
++        return (isSticky(state1) || isSticky(state2)) && !(isSticky(state1) && isSticky(state2) && state1.getBlock() != state2.getBlock());
++    }
++
++    private int find(int cell) {
++        for (int i = 0; i < this.pushCount; i++) if (this.push[i] == cell) return i;
++        return -1;
++    }
++
++    private void add(int cell, BlockState state) {
++        this.push[this.pushCount] = cell;
++        this.pushStates[this.pushCount++] = state;
++    }
++
++    private void addDestroyed(int cell) {
++        if (this.destroyCount == this.destroy.length) this.destroy = Arrays.copyOf(this.destroy, this.destroyCount * 2);
++        this.destroy[this.destroyCount++] = cell;
++    }
++
++    // PistonStructureResolver.addBlockLine
++    private boolean addLine(int origin, int facing) {
++        BlockState state = this.state(origin);
++        int piston = this.resolvedPiston, forward = this.resolvedDirection;
++        if (state.isAir() || !this.isPushable(state, origin, false, facing) || origin == piston || this.find(origin) >= 0) return true;
++        if (this.pushCount + 1 > MAX_PUSH) return false;
++        int line = 1, far = origin;
++        while (isSticky(state)) {
++            int cell = this.neighbor(far, forward ^ 1);
++            BlockState last = state;
++            state = this.state(cell);
++            if (state.isAir() || !stick(last, state) || !this.isPushable(state, cell, false, forward ^ 1) || cell == piston) break;
++            if (++line + this.pushCount > MAX_PUSH) return false;
++            far = cell;
++        }
++
++        int cell = far;
++        this.add(cell, this.state(cell));
++        while (cell != origin) {
++            cell = this.neighbor(cell, forward);
++            this.add(cell, this.state(cell));
++        }
++
++        while (true) {
++            cell = this.neighbor(cell, forward);
++            int index = this.find(cell);
++            if (index > -1) {
++                this.reorder(line, index);
++                for (int i = 0; i <= index + line; i++) {
++                    if (isSticky(this.pushStates[i]) && !this.addBranches(this.push[i], this.pushStates[i])) return false;
++                }
++                return true;
++            }
++            state = this.state(cell);
++            if (state.isAir()) return true;
++            if (!this.isPushable(state, cell, true, forward) || cell == piston) return false;
++            if (state.hlcyPush == BlockState.PUSH_DESTROY) {
++                this.addDestroyed(cell);
++                return true;
++            }
++            if (this.pushCount >= MAX_PUSH) return false;
++            this.add(cell, state);
++            line++;
++        }
++    }
++
++    // the last ones go to the place of the one they ran into
++    private void reorder(int last, int index) {
++        int[] push = this.push.clone();
++        BlockState[] states = this.pushStates.clone();
++        int from = this.pushCount - last;
++        System.arraycopy(push, from, this.push, index, last);
++        System.arraycopy(states, from, this.pushStates, index, last);
++        System.arraycopy(push, index, this.push, index + last, from - index);
++        System.arraycopy(states, index, this.pushStates, index + last, from - index);
++    }
++
++    private boolean addBranches(int cell, BlockState state) {
++        for (int direction = 0; direction < 6; direction++) {
++            if (direction >> 1 == this.resolvedDirection >> 1) continue;
++            int next = this.neighbor(cell, direction);
++            if (stick(this.state(next), state) && !this.addLine(next, direction)) return false;
++        }
++        return true;
++    }
++
++    // ServerLevel.doBlockEvent for a piston; null if it is no block for the engine
++    @Nullable Boolean runBlockEvent(BlockPos pos, Block block, int id, int param) {
++        if (this.chunkGone) this.forgetPages();
++        int cell = this.cell(pos);
++        BlockState state = this.state(cell);
++        if (state.hlcyCore != BlockState.PISTON) return null;
++        return state.getBlock() == block && this.trigger(cell, state, id, param);
++    }
++
++    // PistonBaseBlock.triggerEvent
++    private boolean trigger(int cell, BlockState state, int id, int param) {
++        ServerLevel level = this.level;
++        int facing = state.hlcyFacing.ordinal();
++        if (facing != Direction.from3DDataValue(param & 7).ordinal()) return false;
++        BlockPos pos = this.pos(cell);
++        BlockState extended = (state.hlcyFlags & BlockState.POWERED) != 0 ? state : state.hlcyOther;
++        boolean powered = this.isPowered(cell, facing);
++        if (powered && (id == 1 || id == 2)) {
++            this.set(cell, extended, 2, 512);
++            return false;
++        }
++        if (!powered && id == 0) return false;
++
++        int front = this.neighbor(cell, facing);
++        boolean sticky = state.getBlock() == Blocks.STICKY_PISTON;
++        if (id == 0) {
++            if (!this.move(cell, facing, sticky, true)) return false;
++            this.set(cell, extended, 67, 512);
++            level.playSound(null, pos, SoundEvents.PISTON_EXTEND, SoundSource.BLOCKS, 0.5F, level.random.nextFloat() * 0.25F + 0.6F);
++            level.gameEvent(GameEvent.BLOCK_ACTIVATE, pos, GameEvent.Context.of(extended));
++        } else if (id == 1 || id == 2) {
++            PistonMovingBlockEntity moving = this.movingAt(front);
++            if (moving != null) moving.finalTick();
++            if (!sticky && this.listeners(BlockPistonRetractEvent.getHandlerList(), cell).length > 0
++                && !new BlockPistonRetractEvent(CraftBlock.at(level, pos), Collections.emptyList(), CraftBlock.notchToBlockFace(DIRECTIONS[facing])).callEvent()) return false;
++            BlockState movingBase = MOVING_BASE[facing + (sticky ? 6 : 0)];
++            this.set(cell, movingBase, 276, 512);
++            this.startMoving(cell, movingBase, state.getBlock().defaultBlockState().setValue(PistonBaseBlock.FACING, DIRECTIONS[facing]), facing, false, true);
++            this.updateNeighbors(cell, Blocks.MOVING_PISTON, -1);
++            this.updateShapes(cell, movingBase, 2, 512);
++            if (sticky) {
++                int far = this.neighbor(front, facing);
++                BlockState farState = this.state(far);
++                PistonMovingBlockEntity farMoving = farState.getBlock() == Blocks.MOVING_PISTON ? this.movingAt(far) : null;
++                if (farMoving != null && farMoving.getDirection().ordinal() == facing && farMoving.isExtending()) {
++                    farMoving.finalTick();
++                } else {
++                    this.resolvedDirection = facing ^ 1;
++                    if (id != 1 || farState.isAir() || !this.isPushable(farState, far, false, facing)
++                        || farState.getPistonPushReaction() != PushReaction.NORMAL && farState.hlcyCore != BlockState.PISTON) {
++                        this.remove(front);
++                    } else {
++                        this.move(cell, facing, true, false);
++                    }
++                }
++            } else if (this.state(front) == HEAD[facing]) { // else it is a headless piston
++                this.remove(front);
++            } else {
++                level.getChunkSource().blockChanged(this.pos(front));
++            }
++            level.playSound(null, pos, SoundEvents.PISTON_CONTRACT, SoundSource.BLOCKS, 0.5F, level.random.nextFloat() * 0.15F + 0.6F);
++            level.gameEvent(GameEvent.BLOCK_DEACTIVATE, pos, GameEvent.Context.of(movingBase));
++        }
++        return true;
++    }
++
++    // PistonBaseBlock.moveBlocks
++    private boolean move(int piston, int facing, boolean sticky, boolean extending) {
++        ServerLevel level = this.level;
++        int front = this.neighbor(piston, facing);
++        if (!extending && this.state(front).getBlock() == Blocks.PISTON_HEAD) this.set(front, AIR, 276, 512);
++        if (!this.resolve(piston, facing, extending)) return false;
++        int pushed = this.pushCount, destroyed = this.destroyCount;
++        int[] push = Arrays.copyOf(this.push, pushed); // the next resolve is only a neighbor update away
++        int[] destroy = Arrays.copyOf(this.destroy, destroyed);
++        BlockState[] pushedStates = new BlockState[pushed], destroyedStates = new BlockState[destroyed];
++        int direction = extending ? facing : facing ^ 1;
++
++        if (this.listeners(extending ? BlockPistonExtendEvent.getHandlerList() : BlockPistonRetractEvent.getHandlerList(), piston).length > 0) {
++            List<org.bukkit.block.Block> blocks = new java.util.AbstractList<>() {
++                @Override
++                public int size() {
++                    return pushed + destroyed;
++                }
++
++                @Override
++                public org.bukkit.block.Block get(int index) {
++                    if (index >= pushed + destroyed || index < 0) throw new ArrayIndexOutOfBoundsException(index);
++                    return CraftBlock.at(level, index < pushed ? pos(push[index]) : pos(destroy[index - pushed]));
++                }
++            };
++            org.bukkit.block.Block block = CraftBlock.at(level, this.pos(piston));
++            org.bukkit.block.BlockFace face = CraftBlock.notchToBlockFace(DIRECTIONS[direction]);
++            BlockPistonEvent event = extending ? new BlockPistonExtendEvent(block, blocks, face) : new BlockPistonRetractEvent(block, blocks, face);
++            if (!event.callEvent()) {
++                for (int cell : destroy) this.sendUnchanged(cell);
++                for (int cell : push) {
++                    this.sendUnchanged(cell);
++                    this.sendUnchanged(this.neighbor(cell, direction));
++                }
++                return false;
++            }
++        }
++
++        for (int i = destroyed - 1; i >= 0; i--) {
++            BlockPos pos = this.pos(destroy[i]);
++            BlockState state = this.state(destroy[i]);
++            Block.dropResources(state, level, pos, state.hasBlockEntity() ? level.getBlockEntity(pos) : null, this.pos(piston));
++            this.set(destroy[i], AIR, 18, 512);
++            level.gameEvent(GameEvent.BLOCK_DESTROY, pos, GameEvent.Context.of(state));
++            destroyedStates[i] = state;
++        }
++
++        int left = (1 << pushed) - 1; // the places that no other block moves into, one bit for each
++        for (int i = pushed - 1; i >= 0; i--) {
++            int to = this.neighbor(push[i], direction);
++            left &= ~this.placeOf(push, to);
++            this.set(to, MOVED[facing], 324, 512);
++            BlockState state = pushedStates[i] = this.state(push[i]);
++            this.startMoving(to, MOVED[facing], state, facing, extending, false);
++            this.set(push[i], AIR, 594, 512);
++        }
++
++        if (extending) {
++            BlockState moving = MOVING_BASE[facing + (sticky ? 6 : 0)];
++            left &= ~this.placeOf(push, front);
++            this.set(front, moving, 324, 512);
++            this.startMoving(front, moving, HEAD[facing + (sticky ? 6 : 0)], facing, true, true);
++        }
++
++        int[] order = this.inMapOrder(push, left);
++        for (int i : order) this.set(push[i], AIR, 82, 512);
++        for (int i : order) {
++            pushedStates[i].updateIndirectNeighbourShapes(level, this.pos(push[i]), 2);
++            this.updateShapes(push[i], AIR, 2, 512);
++        }
++
++        for (int i = destroyed - 1; i >= 0; i--) {
++            BlockPos pos = this.pos(destroy[i]);
++            destroyedStates[i].affectNeighborsAfterRemoval(level, pos, false);
++            destroyedStates[i].updateIndirectNeighbourShapes(level, pos, 2);
++            this.updateNeighbors(destroy[i], destroyedStates[i].getBlock(), -1);
++        }
++        for (int i = pushed - 1; i >= 0; i--) this.updateNeighbors(push[i], pushedStates[i].getBlock(), -1);
++        if (extending) this.updateNeighbors(front, Blocks.PISTON_HEAD, -1);
++        return true;
++    }
++
++    private void sendUnchanged(int cell) {
++        this.level.sendBlockUpdated(this.pos(cell), AIR, this.state(cell), Block.UPDATE_ALL);
++    }
++
++    private static int placeOf(int[] push, int cell) {
++        for (int i = 0; i < push.length; i++) if (push[i] == cell) return 1 << i;
++        return 0;
++    }
++
++    // The order in which a HashMap with all these places, put in one after the other, goes through those that are left.
++    // It has 16 buckets: at most 12 connected blocks never fill more than that and never make a tree of one.
++    private int[] inMapOrder(int[] push, int left) {
++        int[] order = new int[Integer.bitCount(left)];
++        int size = 0;
++        for (int i = 0; i < push.length; i++) {
++            if ((left >> i & 1) == 0) continue;
++            int at = size++;
++            int bucket = this.bucket(push[i]);
++            for (; at > 0 && this.bucket(push[order[at - 1]]) > bucket; at--) order[at] = order[at - 1];
++            order[at] = i;
++        }
++        return order;
++    }
++
++    private int bucket(int cell) {
++        int hash = this.pos(cell).hashCode();
++        return (hash ^ hash >>> 16) & 15;
++    }
++
++    // ---- blocks in motion ----
++
++    // A block moves for only three ticks. Until the slice of the areas ends (or somebody asks for all block entities of a chunk), its block entity
++    // is only known here: this is its ticker in the list of the area, and Level.getBlockEntity finds it through Page.movers.
++    private final class Mover implements TickingBlockEntity {
++        final PistonMovingBlockEntity moving;
++        final Page page;
++        final int index;
++        int number = -1; // in HlcyRedstone.movers, -1 once it is not there anymore
++        int place = -1; // in the list of the area, -1 while it waits for the next pass
++
++        Mover(PistonMovingBlockEntity moving, Page page, int index) {
++            this.moving = moving;
++            this.page = page;
++            this.index = index;
++        }
++
++        @Override
++        public boolean hlcyTickInPass(ServerLevel level, long pass) {
++            PistonMovingBlockEntity moving = this.moving;
++            if (moving.isRemoved()) {
++                HlcyRedstone.this.forget(this);
++                return false;
++            }
++            Page page = this.page;
++            byte ticking = page.chunk.hlcyTickingInPass(level, pass);
++            if (ticking == LevelChunk.HLCY_NOT_TICKING) return true;
++            if (page.sections[page.section] != page.in) page.useSection();
++            BlockState state = page.states[this.index];
++            if (ticking != LevelChunk.HLCY_TICKING || state.getBlock() != Blocks.MOVING_PISTON) return HlcyRedstone.this.share(this).hlcyTickInPass(level, pass);
++            try {
++                PistonMovingBlockEntity.tick(level, moving.getBlockPos(), state, moving);
++            } catch (Throwable throwable) {
++                page.chunk.hlcyTickFailed(moving.getBlockPos(), throwable);
++            }
++            if (!moving.isRemoved()) return true;
++            HlcyRedstone.this.forget(this);
++            return false;
++        }
++
++        @Override
++        public void hlcyPlaced(@Nullable HlcyTickArea area, int index) {
++            this.place = index;
++        }
++
++        @Override
++        public void tick() {
++            HlcyRedstone.this.share(this).tick();
++        }
++
++        @Override
++        public boolean isRemoved() {
++            return this.moving.isRemoved();
++        }
++
++        @Override
++        public BlockPos getPos() {
++            return this.moving.getBlockPos();
++        }
++
++        @Override
++        public String getType() {
++            return BlockEntityType.getKey(this.moving.getType()).toString();
++        }
++    }
++
++    private static final Mover[] NO_MOVERS = new Mover[4096];
++    private Mover[] movers = new Mover[64];
++    private int moverCount;
++
++    // Level.setBlockEntity with a new PistonMovingBlockEntity
++    private void startMoving(int cell, BlockState moving, BlockState moved, int facing, boolean extending, boolean source) {
++        ServerLevel level = this.level;
++        BlockPos pos = this.pos(cell);
++        PistonMovingBlockEntity blockEntity = new PistonMovingBlockEntity(pos, moving, moved, DIRECTIONS[facing], extending, source);
++        Page page = this.pages[cell >>> 12];
++        int index = cell & 4095;
++        if (page.chunk == null || page.states[index] != moving || page.movers[index] != null || level.captureBlockStates || !this.area.contains(pos) || !page.chunk.hlcyCanHide(pos)) {
++            level.setBlockEntity(blockEntity);
++            return;
++        }
++        blockEntity.setLevel(level);
++        blockEntity.clearRemoved();
++        if (page.movers == NO_MOVERS) page.movers = new Mover[4096];
++        if (this.moverCount == this.movers.length) this.movers = Arrays.copyOf(this.movers, this.moverCount * 2);
++        Mover mover = new Mover(blockEntity, page, index);
++        mover.number = this.moverCount;
++        page.movers[index] = this.movers[this.moverCount++] = mover;
++        level.hlcyMoving++;
++        this.area.addTicker(mover);
++    }
++
++    private void forget(Mover mover) {
++        if (mover.number < 0) return;
++        Mover last = this.movers[--this.moverCount];
++        this.movers[last.number = mover.number] = last;
++        this.movers[this.moverCount] = null;
++        mover.number = -1;
++        mover.page.movers[mover.index] = null;
++        this.level.hlcyMoving--;
++    }
++
++    // From now on it is a normal block entity. Returns its new ticker
++    private TickingBlockEntity share(Mover mover) {
++        this.forget(mover);
++        TickingBlockEntity ticker = mover.page.chunk.hlcyShare(mover.moving);
++        this.area.replaceTicker(mover.place, mover, ticker);
++        return ticker;
++    }
++
++    void shareMoving() {
++        while (this.moverCount > 0) this.share(this.movers[this.moverCount - 1]);
++    }
++
++    void shareMovingAt(BlockPos pos) {
++        Mover mover = this.moverAt(pos);
++        if (mover != null) this.share(mover);
++    }
++
++    @Nullable BlockEntity movingAt(BlockPos pos) {
++        Mover mover = this.moverAt(pos);
++        return mover == null || mover.moving.isRemoved() ? null : mover.moving;
++    }
++
++    private @Nullable Mover moverAt(BlockPos pos) {
++        int x = pos.getX(), y = pos.getY(), z = pos.getZ();
++        Page page = this.pageAt.get(SectionPos.asLong(x >> 4, y >> 4, z >> 4));
++        return page == null ? null : page.movers[(y & 15) << 8 | (z & 15) << 4 | x & 15];
++    }
++
++    private @Nullable PistonMovingBlockEntity movingAt(int cell) {
++        Mover mover = this.pages[cell >>> 12].movers[cell & 4095];
++        if (mover != null) return mover.moving;
++        return (this.state(cell).hlcyFlags & BlockState.HAS_BLOCK_ENTITY) != 0 && this.level.getBlockEntity(this.pos(cell)) instanceof PistonMovingBlockEntity moving ? moving : null;
++    }
++
++    // Level.removeBlockEntity
++    private void removeBlockEntity(int cell) {
++        Mover mover = this.pages[cell >>> 12].movers[cell & 4095];
++        if (mover == null) {
++            this.level.removeBlockEntity(this.pos(cell));
++            return;
++        }
++        this.forget(mover);
++        mover.moving.setRemoved();
++    }
++
++    // Block.updateFromNeighbourShapes
++    private BlockState shapedByNeighbors(int cell, BlockState state) {
++        for (int direction : SHAPE_ORDER) {
++            if ((state.hlcyFlags >> BlockState.SHAPES + direction & 1) == 0) continue;
++            if (state.hlcyCore == BlockState.OBSERVER) {
++                this.level.hlcyScheduleNew(this.pos(cell), state.getBlock(), 2);
++                continue;
++            }
++            if (state.hlcyCore == BlockState.HEAD) {
++                if (!this.hasBase(cell, state)) state = AIR;
++                continue;
++            }
++            int other = this.neighbor(cell, direction);
++            state = state.updateShape(this.level, this.level, this.pos(cell), DIRECTIONS[direction], this.pos(other), this.state(other), this.level.getRandom());
++        }
++        return state;
++    }
++
++    // PistonMovingBlockEntity.tick, for one that arrived
++    public void arrive(BlockPos at, PistonMovingBlockEntity moving) {
++        int cell = this.cell(at);
++        this.removeBlockEntity(cell);
++        moving.setRemoved();
++        if (this.state(cell).getBlock() != Blocks.MOVING_PISTON) return;
++        BlockState moved = moving.getMovedState();
++        BlockState state = this.shapedByNeighbors(cell, moved);
++        this.vacated = cell;
++        if (state.isAir()) {
++            this.set(cell, moved, 340 | Block.UPDATE_CLIENTS, 512);
++            Block.updateOrDestroy(moved, state, this.level, this.pos(cell), 3);
++            return;
++        }
++        if (state.hasProperty(BlockStateProperties.WATERLOGGED) && state.getValue(BlockStateProperties.WATERLOGGED)) state = state.setValue(BlockStateProperties.WATERLOGGED, false);
++        this.set(cell, state, 67, 512);
++        this.updateNeighbor(cell, state.getBlock());
++    }
++
++    // PistonMovingBlockEntity.finalTick
++    public void finish(BlockPos at, PistonMovingBlockEntity moving) {
++        int cell = this.cell(at);
++        this.removeBlockEntity(cell);
++        moving.setRemoved();
++        if (this.state(cell).getBlock() != Blocks.MOVING_PISTON) return;
++        BlockState state = moving.isSourcePiston() ? AIR : this.shapedByNeighbors(cell, moving.getMovedState());
++        this.vacated = cell;
++        this.set(cell, state, 3, 512);
++        this.updateNeighbor(cell, state.getBlock());
++    }
++}
+diff --git a/net/minecraft/server/level/HlcyTickArea.java b/net/minecraft/server/level/HlcyTickArea.java
+index f0943ed62215306428fca12ab85460e5edfdeffa..1acf78b9572fe17c976233ea82f4a9357be402ce 100644
+--- a/net/minecraft/server/level/HlcyTickArea.java
++++ b/net/minecraft/server/level/HlcyTickArea.java
+@@ -19,6 +19,7 @@ public final class HlcyTickArea {
+     public final LevelTicks<Fluid> fluidTicks;
+     public final it.unimi.dsi.fastutil.objects.ObjectLinkedOpenHashSet<BlockEventData> blockEvents = new it.unimi.dsi.fastutil.objects.ObjectLinkedOpenHashSet<>();
+     public long gameTime;
++    @org.jspecify.annotations.Nullable HlcyRedstone redstone; // once it ran fast enough for it
+     private float rate;
+     private long intervalNanos;
+     public long nextTickNanos;
+@@ -52,6 +53,16 @@ public final class HlcyTickArea {
+         this.placeTickers(this.blockEntityTickers.size() - 1);
+     }
+ 
++    // The same block entity gets another ticker; place: in the list, -1 if it still waits for the next pass
++    void replaceTicker(int place, TickingBlockEntity old, TickingBlockEntity ticker) {
++        if (place < 0) {
++            this.pendingBlockEntityTickers.set(this.pendingBlockEntityTickers.indexOf(old), ticker);
++            return;
++        }
++        this.blockEntityTickers.set(place, ticker);
++        ticker.hlcyPlaced(this, place);
++    }
++
+     void flushPendingTickers() {
+         if (this.pendingBlockEntityTickers.isEmpty()) return;
+         int from = this.blockEntityTickers.size();
+@@ -88,7 +99,7 @@ public final class HlcyTickArea {
+     }
+ 
+     private void wakeAll() {
+-        for (int i = 0; i < this.blockEntityTickers.size(); i++) this.wakeTicker(i);
++        for (int i = 0; i < this.blockEntityTickers.size(); i++) if (this.blockEntityTickers.get(i) != null) this.wakeTicker(i);
+     }
+ 
+     void wakeHoppers() {
+@@ -111,7 +122,6 @@ public final class HlcyTickArea {
+     // One pass over the tickers that are awake, in the order of the list. One that wakes up another later in the list still gets it into this pass.
+     void tickBlockEntities(ServerLevel level, long pass) {
+         java.util.ArrayList<TickingBlockEntity> tickers = this.blockEntityTickers;
+-        int firstRemoved = Integer.MAX_VALUE;
+         this.flushPendingTickers();
+         int otherWork = level.getServer().hlcyOtherWork.get();
+         if (this.seenWork != otherWork) {
+@@ -136,8 +146,10 @@ public final class HlcyTickArea {
+                 TickingBlockEntity ticker = tickers.get(i);
+                 this.tickingIndex = i;
+                 if (!ticker.hlcyTickInPass(level, pass)) { // one that is removed while ticking goes with the next pass
+-                    firstRemoved = Math.min(firstRemoved, i);
+-                    if (i < tickers.size()) tickers.set(i, null);
++                    if (i < tickers.size()) tickers.set(i, null).hlcyPlaced(null, 0); // when FAWE is at it too, it may come back to life and wake up
++                    this.awakeTickers[i >> 6] &= ~(1L << i);
++                    this.firstGap = Math.min(this.firstGap, i);
++                    this.gaps++;
+                 } else if (ticker.hlcyIsIdle()) {
+                     this.awakeTickers[i >> 6] &= ~(1L << i);
+                     if (ticker.hlcyIsHopper()) this.sleepingHoppers[i >> 6] |= 1L << i;
+@@ -146,11 +158,16 @@ public final class HlcyTickArea {
+         } finally {
+             this.tickingBlockEntities = false;
+             this.tickingIndex = Integer.MAX_VALUE;
+-            if (firstRemoved < tickers.size()) this.closeGaps(firstRemoved);
++            if (this.gaps > 32 && this.gaps > tickers.size() >> 2) this.closeGaps(this.firstGap);
+         }
+     }
+ 
++    // The places of removed tickers stay empty (null, not awake) until there are many
++    private int gaps, firstGap = Integer.MAX_VALUE;
++
+     private void closeGaps(int from) {
++        this.gaps = 0;
++        this.firstGap = Integer.MAX_VALUE;
+         java.util.ArrayList<TickingBlockEntity> tickers = this.blockEntityTickers;
+         int kept = from;
+         for (int i = from, size = tickers.size(); i < size; i++) {
+diff --git a/net/minecraft/server/level/ServerChunkCache.java b/net/minecraft/server/level/ServerChunkCache.java
+index 30f78b09c11103aeaf3e530971772c7521ae097e..9cd0ee3733705054960aa2d958a9cf6caa56b976 100644
+--- a/net/minecraft/server/level/ServerChunkCache.java
++++ b/net/minecraft/server/level/ServerChunkCache.java
+@@ -105,6 +105,7 @@ public class ServerChunkCache extends ChunkSource implements ca.spottedleaf.moon
+     public final void moonrise$setFullChunk(final int chunkX, final int chunkZ, final LevelChunk chunk) {
+         final long key = ca.spottedleaf.moonrise.common.util.CoordinateUtils.getChunkKey(chunkX, chunkZ);
+         this.hlcyChunks[chunkX & 31 | (chunkZ & 31) << 5] = null; // Halcyon - faster block access
++        this.level.hlcyChunkChanged(chunkX, chunkZ); // Halcyon - faster redstone
+         if (chunk == null) {
+             this.fullChunks.remove(key);
+         } else {
+diff --git a/net/minecraft/server/level/ServerLevel.java b/net/minecraft/server/level/ServerLevel.java
+index 119f4295ec6878d291c07af5a008aa434879b3ba..70b85889c86022ff41c62353aa32e0b6df5ad54d 100644
+--- a/net/minecraft/server/level/ServerLevel.java
++++ b/net/minecraft/server/level/ServerLevel.java
+@@ -1055,10 +1055,12 @@ public class ServerLevel extends Level implements ServerEntityGetter, WorldGenLe
+     }
+ 
+     private void tickBlock(BlockPos pos, Block block) {
++        if (this.hlcyRedstone == null || !this.hlcyRedstone.tick(pos, block)) { // Halcyon - faster redstone
+         BlockState blockState = this.getBlockState(pos);
+         if (blockState.is(block)) {
+             blockState.tick(this, pos, this.random);
+         }
++        } // Halcyon - faster redstone
+         // Paper start - rewrite chunk system
+         if ((++this.tickedBlocksOrFluids & 7L) == 0L) { // Halcyon - faster redstone: every eighth, not all but every eighth; it reads the clock each time
+             ((ca.spottedleaf.moonrise.patches.chunk_system.server.ChunkSystemMinecraftServer) this.server).moonrise$executeMidTickTasks();
+@@ -1183,6 +1185,7 @@ public class ServerLevel extends Level implements ServerEntityGetter, WorldGenLe
+     public void hlcyRemoveTickArea(HlcyTickArea area) {
+         if (!this.hlcyTickAreas.remove(area)) return;
+         area.removed = true;
++        if (area.redstone != null) area.redstone.shareMoving(); // Halcyon - faster redstone
+         this.hlcyRebuildChunkMap();
+         long shift = this.getLevelData().getGameTime() - area.gameTime;
+         area.blockTicks.moveAreaTo(this.blockTicks, area.box, shift);
+@@ -1191,6 +1194,7 @@ public class ServerLevel extends Level implements ServerEntityGetter, WorldGenLe
+         area.flushPendingTickers();
+         area.wakeHoppers();
+         for (TickingBlockEntity ticker : area.blockEntityTickers) {
++            if (ticker == null) continue; // a gap
+             ticker.hlcyPlaced(null, 0);
+             if (!ticker.isRemoved()) this.blockEntityTickers.add(ticker); // plugin tickers too, not routed by position again
+         }
+@@ -1458,6 +1462,7 @@ public class ServerLevel extends Level implements ServerEntityGetter, WorldGenLe
+ 
+     private long hlcyBlockEntityPass; // numbers the passes of all areas, so a chunk knows if its ticking check is from this one
+     public boolean hlcyGameEventListeners; // a sculk sensor, warden or the like was there since the start
++    public int hlcyListenersChanged; // counts new ones, and chunks that come or go
+ 
+     // the first item entity or container entity came into this chunk; the hoppers for which hlcyNoneNear asks it may sleep
+     @Override
+@@ -1497,7 +1502,9 @@ public class ServerLevel extends Level implements ServerEntityGetter, WorldGenLe
+         this.hlcyTickingArea = area;
+         this.hlcyBatching = area.batchesPackets();
+         this.handlingTick = true;
++        net.minecraft.world.level.redstone.CollectingNeighborUpdater updater = (net.minecraft.world.level.redstone.CollectingNeighborUpdater) this.neighborUpdater;
+         try {
++            updater.hlcyRedstone = this.hlcyRedstone = this.hlcyRedstoneFor(area, updater); // Halcyon - faster redstone
+             long time = ++area.gameTime;
+             area.blockTicks.tick(time, paperConfig().environment.maxBlockTicks, this::tickBlock);
+             area.fluidTicks.tick(time, paperConfig().environment.maxFluidTicks, this::tickFluid);
+@@ -1532,9 +1539,54 @@ public class ServerLevel extends Level implements ServerEntityGetter, WorldGenLe
+             this.handlingTick = false;
+             this.hlcyTickingArea = null;
+             this.hlcyBatching = false;
++            updater.hlcyRedstone = this.hlcyRedstone = null; // Halcyon - faster redstone
++            if (!this.server.hlcyInAreaSlice()) this.hlcyShareMoving(); // Halcyon - faster redstone
+         }
+     }
+ 
++    // Halcyon start - faster redstone
++    void hlcyChunkChanged(int chunkX, int chunkZ) {
++        this.hlcyListenersChanged++;
++        for (HlcyTickArea area : this.hlcyTickAreas) if (area.redstone != null) area.redstone.chunkChanged(chunkX, chunkZ);
++    }
++
++    private @Nullable HlcyRedstone hlcyRedstoneFor(HlcyTickArea area, net.minecraft.world.level.redstone.CollectingNeighborUpdater updater) {
++        HlcyRedstone redstone = area.redstone;
++        if (this.hlcyBatching && !updater.hlcyIsUpdating()) {
++            if (redstone == null) area.redstone = redstone = new HlcyRedstone(this, area, updater.hlcyMaxUpdates());
++            if (redstone.begin()) return redstone;
++        }
++        if (redstone != null) redstone.shareMoving();
++        if (!this.hlcyBatching) area.redstone = null;
++        return null;
++    }
++
++    // Blocks in motion that only a HlcyRedstone knows so far (Level.hlcyMoving counts them) get into the maps of their chunks
++    @Override
++    public void hlcyShareMoving() {
++        if (this.hlcyMoving == 0 || Thread.currentThread() != this.thread) return; // other threads see the state after the last slice
++        for (HlcyTickArea area : this.hlcyTickAreas) if (area.redstone != null) area.redstone.shareMoving();
++    }
++
++    @Override
++    public void hlcyShareMovingAt(BlockPos pos) {
++        HlcyTickArea area = Thread.currentThread() == this.thread ? this.hlcyAreaAt(pos) : null;
++        if (area != null && area.redstone != null) area.redstone.shareMovingAt(pos);
++    }
++
++    @Override
++    public @Nullable net.minecraft.world.level.block.entity.BlockEntity hlcyMovingAt(BlockPos pos) {
++        HlcyTickArea area = Thread.currentThread() == this.thread ? this.hlcyAreaAt(pos) : null;
++        return area == null || area.redstone == null ? null : area.redstone.movingAt(pos);
++    }
++
++    // Whether no entity can touch something that moves in or next to this place
++    @Override
++    public boolean hlcyNothingAround(BlockPos pos) {
++        return this.moonrise$getEntityLookup().hlcyNothingAround(pos.getX(), pos.getY(), pos.getZ());
++    }
++    // Halcyon end - faster redstone
++
+     // Halcyon start - fewer packets at high area tick rates
+     private final it.unimi.dsi.fastutil.longs.LongOpenHashSet hlcyBatchedEffects = new it.unimi.dsi.fastutil.longs.LongOpenHashSet();
+     private final java.util.Map<BlockEventData, BlockEventData> hlcyBatchedBlockEvents = new java.util.LinkedHashMap<>();
+@@ -2329,6 +2381,12 @@ public class ServerLevel extends Level implements ServerEntityGetter, WorldGenLe
+     }
+ 
+     private boolean doBlockEvent(BlockEventData event) {
++        // Halcyon start - faster redstone
++        if (this.hlcyRedstone != null) {
++            Boolean done = this.hlcyRedstone.runBlockEvent(event.pos(), event.block(), event.paramA(), event.paramB());
++            if (done != null) return done;
++        }
++        // Halcyon end - faster redstone
+         BlockState blockState = this.getBlockState(event.pos());
+         return blockState.is(event.block()) && blockState.triggerEvent(this, event.pos(), event.paramA(), event.paramB());
+     }
+diff --git a/net/minecraft/server/level/ThreadedLevelLightEngine.java b/net/minecraft/server/level/ThreadedLevelLightEngine.java
+index 3d675749712d8032b7a9eba0687e4cb59186e5ea..4a6553bec9d311cd3792b20dd7ab3363efc90ab9 100644
+--- a/net/minecraft/server/level/ThreadedLevelLightEngine.java
++++ b/net/minecraft/server/level/ThreadedLevelLightEngine.java
+@@ -173,7 +173,10 @@ public class ThreadedLevelLightEngine extends LevelLightEngine implements AutoCl
+ 
+     private final it.unimi.dsi.fastutil.longs.LongLinkedOpenHashSet hlcyChangedBlocks = new it.unimi.dsi.fastutil.longs.LongLinkedOpenHashSet();
+ 
++    public int hlcyQueued; // counts how often that happened, for the server thread
++
+     public void hlcyQueueChangedBlocks() {
++        this.hlcyQueued++;
+         while (!this.hlcyChangedBlocks.isEmpty()) this.hlcyQueueChangedBlock(BlockPos.of(this.hlcyChangedBlocks.removeFirstLong()));
+     }
+ 
+diff --git a/net/minecraft/world/level/Level.java b/net/minecraft/world/level/Level.java
+index ffb895d7726c9cb48e7327b33b36b038c59451e7..d4ba662fe51bb769f7ddfa69ac149a7f2cb71e34 100644
+--- a/net/minecraft/world/level/Level.java
++++ b/net/minecraft/world/level/Level.java
+@@ -133,6 +133,24 @@ public abstract class Level implements LevelAccessor, UUIDLookup<Entity>, AutoCl
+             && this.getBlockEntity(pos) instanceof net.minecraft.world.level.block.piston.PistonMovingBlockEntity moving && moving.hlcyShownAsArrived;
+     }
+     // Halcyon end
++    // Halcyon start - faster redstone
++    public @Nullable net.minecraft.server.level.HlcyRedstone hlcyRedstone; // set while an area ticks that it calculates, only for the server thread
++    public int hlcyMoving; // see ServerLevel.hlcyShareMoving, which does nothing if this is 0
++
++    public void hlcyShareMoving() {
++    }
++
++    public void hlcyShareMovingAt(BlockPos pos) {
++    }
++
++    public @Nullable BlockEntity hlcyMovingAt(BlockPos pos) {
++        return null;
++    }
++
++    public boolean hlcyNothingAround(BlockPos pos) {
++        return false;
++    }
++    // Halcyon end - faster redstone
+     public net.minecraft.world.level.chunk.LevelChunk hlcyBlockEntityChunk; // Halcyon - chunk of the block entity ticking in an area pass, else null
+     protected final NeighborUpdater neighborUpdater;
+     private final List<TickingBlockEntity> pendingBlockEntityTickers = Lists.newArrayList();
+@@ -1126,6 +1144,7 @@ public abstract class Level implements LevelAccessor, UUIDLookup<Entity>, AutoCl
+             return true;
+         }
+         // CraftBukkit end
++        if (this.hlcyRedstone != null && !this.captureBlockStates && Thread.currentThread() == this.thread) return this.hlcyRedstone.set(pos, state, flags, recursionLeft); // Halcyon - faster redstone
+         if (this.isOutsideBuildHeight(pos)) {
+             return false;
+         } else if (!this.isClientSide && this.isDebug()) {
+@@ -1236,10 +1255,7 @@ public abstract class Level implements LevelAccessor, UUIDLookup<Entity>, AutoCl
+                 blockState.updateIndirectNeighbourShapes(this, pos, i, recursionLeft - 1); // Don't call an event for the old block to limit event spam
+                 boolean cancelledUpdates = false; // Paper - Fix block place logic
+                 if (((ServerLevel)this).hasPhysicsEvent) { // Paper - BlockPhysicsEvent
+-                    // Halcyon start - faster redstone
+-                    org.bukkit.plugin.RegisteredListener[] listeners = net.minecraft.world.level.redstone.NeighborUpdater.hlcyListeners(pos.getX(), pos.getY(), pos.getZ());
+-                    cancelledUpdates = listeners.length > 0 && net.minecraft.world.level.redstone.NeighborUpdater.hlcyCancelled(this, this.hlcyPhysicsEvent(pos, state), listeners); // Paper - Fix block place logic
+-                    // Halcyon end - faster redstone
++                    cancelledUpdates = this.hlcyPhysicsCancelled(pos, state); // Paper - Fix block place logic // Halcyon - faster redstone
+                 }
+                 // CraftBukkit end
+                 if (!cancelledUpdates) { // Paper - Fix block place logic
+@@ -1253,9 +1269,11 @@ public abstract class Level implements LevelAccessor, UUIDLookup<Entity>, AutoCl
+     }
+     // CraftBukkit end
+     // Halcyon start - faster redstone
+-    private org.bukkit.event.block.BlockPhysicsEvent hlcyPhysicsEvent(BlockPos pos, BlockState state) {
++    public final boolean hlcyPhysicsCancelled(BlockPos pos, BlockState state) {
++        org.bukkit.plugin.RegisteredListener[] listeners = net.minecraft.world.level.redstone.NeighborUpdater.hlcyListeners(pos.getX(), pos.getY(), pos.getZ());
++        if (listeners.length == 0) return false;
+         org.bukkit.block.Block block = org.bukkit.craftbukkit.block.CraftBlock.at(this, pos);
+-        return new org.bukkit.craftbukkit.event.CraftBlockPhysicsEvent(block, state, block);
++        return net.minecraft.world.level.redstone.NeighborUpdater.hlcyCancelled(this, new org.bukkit.craftbukkit.event.CraftBlockPhysicsEvent(block, state, block), listeners);
+     }
+     // Halcyon end - faster redstone
+     public void updatePOIOnBlockStateChange(BlockPos pos, BlockState oldState, BlockState newState) {
+diff --git a/net/minecraft/world/level/block/ObserverBlock.java b/net/minecraft/world/level/block/ObserverBlock.java
+index 5860d235e81484cbcc950cc7ba7e5e3bf6452431..a48f09f12e6feb75c5079594f423719e149b6fe7 100644
+--- a/net/minecraft/world/level/block/ObserverBlock.java
++++ b/net/minecraft/world/level/block/ObserverBlock.java
+@@ -70,7 +70,7 @@ public class ObserverBlock extends DirectionalBlock {
+     }
+ 
+     // Halcyon start - faster redstone: only build the event if somebody listens
+-    private static boolean hlcyRefused(ServerLevel level, BlockPos pos, int oldCurrent, int newCurrent) {
++    public static boolean hlcyRefused(ServerLevel level, BlockPos pos, int oldCurrent, int newCurrent) {
+         return org.bukkit.craftbukkit.HlcyStoplag.listeners(org.bukkit.event.block.BlockRedstoneEvent.getHandlerList(), pos.getX(), pos.getY(), pos.getZ()).length > 0
+             && org.bukkit.craftbukkit.event.CraftEventFactory.callRedstoneChange(level, pos, oldCurrent, newCurrent).getNewCurrent() != newCurrent;
+     }
+diff --git a/net/minecraft/world/level/block/piston/PistonMovingBlockEntity.java b/net/minecraft/world/level/block/piston/PistonMovingBlockEntity.java
+index 5a9f2fb6abcd15a056c290c567e3e4a3f0a2fb98..08f36433badd78be18065761985b71491cdc0b98 100644
+--- a/net/minecraft/world/level/block/piston/PistonMovingBlockEntity.java
++++ b/net/minecraft/world/level/block/piston/PistonMovingBlockEntity.java
+@@ -278,6 +278,10 @@ public class PistonMovingBlockEntity extends BlockEntity {
+         if (this.level != null && (this.progressO < 1.0F || this.level.isClientSide)) {
+             this.progress = 1.0F;
+             this.progressO = this.progress;
++            if (this.level.hlcyRedstone != null) { // Halcyon - faster redstone
++                this.level.hlcyRedstone.finish(this.worldPosition, this);
++                return;
++            }
+             this.level.removeBlockEntity(this.worldPosition);
+             this.setRemoved();
+             if (this.level.getBlockState(this.worldPosition).is(Blocks.MOVING_PISTON)) {
+@@ -312,6 +316,8 @@ public class PistonMovingBlockEntity extends BlockEntity {
+         if (blockEntity.progressO >= 1.0F) {
+             if (level.isClientSide && blockEntity.deathTicks < 5) {
+                 blockEntity.deathTicks++;
++            } else if (level.hlcyRedstone != null) { // Halcyon - faster redstone
++                level.hlcyRedstone.arrive(pos, blockEntity);
+             } else {
+                 level.removeBlockEntity(pos);
+                 blockEntity.setRemoved();
+@@ -334,8 +340,10 @@ public class PistonMovingBlockEntity extends BlockEntity {
+             }
+         } else {
+             float f = blockEntity.progress + 0.5F;
++            if (!level.hlcyNothingAround(pos)) { // Halcyon - faster pistons
+             moveCollidedEntities(level, pos, f, blockEntity);
+             moveStuckEntities(level, pos, f, blockEntity);
++            } // Halcyon - faster pistons
+             blockEntity.progress = f;
+             if (blockEntity.progress >= 1.0F) {
+                 blockEntity.progress = 1.0F;
+diff --git a/net/minecraft/world/level/block/state/BlockBehaviour.java b/net/minecraft/world/level/block/state/BlockBehaviour.java
+index 69a5b536fdd7520f5425fcf3053ba777ed942791..a0331050de7f8138f3c3238b138b194a93cf5c14 100644
+--- a/net/minecraft/world/level/block/state/BlockBehaviour.java
++++ b/net/minecraft/world/level/block/state/BlockBehaviour.java
+@@ -601,7 +601,9 @@ public abstract class BlockBehaviour implements FeatureElement {
+         // Halcyon start - faster redstone: skip calls to blocks that do nothing in them
+         public static final int INDIRECT_SHAPES = 1; // the block does something in updateIndirectNeighbourShapes
+         public static final int IGNORES_NEIGHBORS = 2; // the block does not react to neighborChanged
+-        public static final int POWERED = 1 << 27; // of an observer
++        public static final int POWERED = 1 << 27; // of an observer; of a piston: extended
++        public static final int ACTS_PLACED = 1 << 28, ACTS_REMOVED = 1 << 29; // the block does something in onPlace, in affectNeighborsAfterRemoval
++        public static final int ANALOG = 1 << 30; // hasAnalogOutputSignal
+         public static final int SHAPES = 21; // shift, one bit for each direction: the block may react to an updateShape from there
+         public static final int CONDUCTOR = 4, ASK_CONDUCTOR = 8, SIGNAL_SOURCE = 16; // ASK: more than the block state decides about it
+         public static final int HAS_BLOCK_ENTITY = 32, CONTAINER_HOLDER = 64; // where a hopper may find a container
+@@ -613,7 +615,8 @@ public abstract class BlockBehaviour implements FeatureElement {
+             protected Integer computeValue(final Class<?> block) {
+                 return (ignores(block, "neighborChanged") ? IGNORES_NEIGHBORS : 0)
+                     | (ignores(block, "getSignal") && ignores(block, "getDirectSignal") ? 0 : ASK_SIGNAL)
+-                    | (ignores(block, "updateIndirectNeighbourShapes") ? 0 : INDIRECT_SHAPES);
++                    | (ignores(block, "updateIndirectNeighbourShapes") ? 0 : INDIRECT_SHAPES)
++                    | (ignores(block, "onPlace") ? 0 : ACTS_PLACED) | (ignores(block, "affectNeighborsAfterRemoval") ? 0 : ACTS_REMOVED);
+             }
+ 
+             private static boolean ignores(final Class<?> block, final String method) {
+@@ -662,7 +665,7 @@ public abstract class BlockBehaviour implements FeatureElement {
+ 
+         private int calculateHlcyFlags() {
+             int flags = IGNORES.get(this.getBlock().getClass()) | this.calculateShapeDirections() << SHAPES | (this.getBlock().isSignalSource(this.asState()) ? SIGNAL_SOURCE : 0)
+-                | (this.hasBlockEntity() ? HAS_BLOCK_ENTITY : 0) | (this.getBlock() instanceof net.minecraft.world.WorldlyContainerHolder ? CONTAINER_HOLDER : 0);
++                | (this.hasAnalogOutputSignal() ? ANALOG : 0) | (this.hasBlockEntity() ? HAS_BLOCK_ENTITY : 0) | (this.getBlock() instanceof net.minecraft.world.WorldlyContainerHolder ? CONTAINER_HOLDER : 0);
+             if (this.cache == null && !(this.getBlock() instanceof net.minecraft.world.level.block.piston.MovingPistonBlock)) { // that one never conducts
+                 flags |= ASK_CONDUCTOR;
+             } else if (this.isRedstoneConductor(EmptyBlockGetter.INSTANCE, BlockPos.ZERO)) {
+@@ -685,6 +688,7 @@ public abstract class BlockBehaviour implements FeatureElement {
+         // Halcyon - faster block changes: what a chunk counts and what the light engine asks for; if both states have the same, there is nothing to do
+         public static final int COUNTED = 15, LIGHT_BY_SHAPE = 1 << 14;
+         public int hlcyKind;
++        public byte hlcyHeightmaps; // whether it counts for the heightmaps in LevelChunk.HLCY_HEIGHTMAPS, one bit for each
+         public static final int HLCY_SLOTS = 64;
+         public int hlcySlot; // states next to each other in the registry, like those of a block, have different ones
+ 
+@@ -699,9 +703,15 @@ public abstract class BlockBehaviour implements FeatureElement {
+             return ((this.hlcyKind ^ other.hlcyKind | this.hlcyKind & LIGHT_BY_SHAPE) & ~COUNTED) == 0;
+         }
+ 
+-        // observers and pistons
++        public int hlcyId; // in the registry
++        public static final byte OBSERVER = 1, PISTON = 2, HEAD = 3, WIRE = 4;
++        public byte hlcyCore; // a block that HlcyRedstone calculates itself, else 0
++        // observers, pistons and their heads
+         public Direction hlcyFacing;
+-        public BlockState hlcyOther; // the same one powered or not powered (observer), extended or not extended (piston)
++        public BlockState hlcyOther; // the same one powered or not powered (observer), extended or not extended (piston); the piston it belongs to (head)
++        // wires, 0 for all other blocks
++        public byte hlcyPower;
++        public short hlcySides; // RedstoneSide.ordinal(), two bits for each direction from north on
+ 
+         // what PistonBaseBlock.isPushable knows from the state alone
+         public static final byte PUSH_NORMAL = 0, PUSH_AIR = 1, PUSH_NEVER = 2, PUSH_UNBREAKABLE = 3, PUSH_DESTROY = 4, PUSH_ONLY = 5;
+@@ -741,14 +751,32 @@ public abstract class BlockBehaviour implements FeatureElement {
+                 this.hlcyFacing = this.getValue(net.minecraft.world.level.block.ObserverBlock.FACING);
+                 this.hlcyOther = this.cycle(net.minecraft.world.level.block.ObserverBlock.POWERED);
+                 if (this.getValue(net.minecraft.world.level.block.ObserverBlock.POWERED)) this.hlcyFlags |= POWERED;
++                this.hlcyCore = OBSERVER;
+             } else if (this.getBlock() instanceof net.minecraft.world.level.block.piston.PistonBaseBlock) {
+                 this.hlcyFacing = this.getValue(net.minecraft.world.level.block.piston.PistonBaseBlock.FACING);
+                 this.hlcyOther = this.cycle(net.minecraft.world.level.block.piston.PistonBaseBlock.EXTENDED);
++                if (this.getValue(net.minecraft.world.level.block.piston.PistonBaseBlock.EXTENDED)) this.hlcyFlags |= POWERED;
++                this.hlcyCore = PISTON;
++            } else if (this.getBlock() instanceof net.minecraft.world.level.block.piston.PistonHeadBlock) {
++                this.hlcyFacing = this.getValue(net.minecraft.world.level.block.piston.PistonHeadBlock.FACING);
++                this.hlcyOther = (this.getValue(net.minecraft.world.level.block.piston.PistonHeadBlock.TYPE) == net.minecraft.world.level.block.state.properties.PistonType.STICKY ? Blocks.STICKY_PISTON : Blocks.PISTON)
++                    .defaultBlockState().setValue(net.minecraft.world.level.block.piston.PistonBaseBlock.FACING, this.hlcyFacing).setValue(net.minecraft.world.level.block.piston.PistonBaseBlock.EXTENDED, true);
++                this.hlcyCore = HEAD;
++            } else if (this.getBlock() instanceof net.minecraft.world.level.block.RedStoneWireBlock) {
++                this.hlcyPower = this.getValue(net.minecraft.world.level.block.RedStoneWireBlock.POWER).byteValue();
++                for (Direction side : Direction.Plane.HORIZONTAL) {
++                    this.hlcySides |= (short) (this.getValue(net.minecraft.world.level.block.RedStoneWireBlock.PROPERTY_BY_DIRECTION.get(side)).ordinal() << (side.ordinal() - 2) * 2);
++                }
++                this.hlcyCore = WIRE;
+             }
+             // Halcyon end - faster redstone
+             this.hlcyTop = this.calculateHlcyTop(); // Halcyon - TNT: what a primed TNT collides with
+ 
+             this.legacySolid = this.calculateSolid();
++            // Halcyon start - faster block changes: Heightmap.Types.isOpaque
++            boolean fills = this.blocksMotion() || !this.getFluidState().isEmpty();
++            this.hlcyHeightmaps = (byte) ((fills ? 1 : 0) | (fills && !(this.getBlock() instanceof net.minecraft.world.level.block.LeavesBlock) ? 2 : 0) | (this.blocksMotion() ? 4 : 0) | (this.isAir() ? 0 : 8));
++            // Halcyon end - faster block changes
+             this.occlusionShape = this.canOcclude ? this.owner.getOcclusionShape(this.asState()) : Shapes.empty();
+             this.solidRender = Block.isShapeFullBlock(this.occlusionShape);
+             if (this.occlusionShape.isEmpty()) {
+@@ -766,7 +794,8 @@ public abstract class BlockBehaviour implements FeatureElement {
+             this.propagatesSkylightDown = this.owner.propagatesSkylightDown(this.asState());
+             this.lightBlock = this.owner.getLightBlock(this.asState());
+             this.hlcyKind = this.calculateHlcyKind(); // Halcyon - faster block changes
+-            this.hlcySlot = Math.floorMod(Block.BLOCK_STATE_REGISTRY.getId(this.asState()), HLCY_SLOTS);
++            this.hlcyId = Block.BLOCK_STATE_REGISTRY.getId(this.asState());
++            this.hlcySlot = Math.floorMod(this.hlcyId, HLCY_SLOTS);
+             // Paper start - rewrite chunk system
+             this.isConditionallyFullOpaque = this.canOcclude & this.useShapeForLightOcclusion;
+             // Paper end - rewrite chunk system
+diff --git a/net/minecraft/world/level/chunk/LevelChunk.java b/net/minecraft/world/level/chunk/LevelChunk.java
+index ddde196e53d3cc3f0adc48a1c653404ad51311bc..783f2f38b8dfbbaa4bce6438f90cc6edc906ee60 100644
+--- a/net/minecraft/world/level/chunk/LevelChunk.java
++++ b/net/minecraft/world/level/chunk/LevelChunk.java
+@@ -394,12 +394,7 @@ public class LevelChunk extends ChunkAccess implements ca.spottedleaf.moonrise.p
+                 if (section.hlcyUnwatch(i1 << 8 | i2 << 4 | i)) this.hlcyWakeHoppers(pos); // Halcyon - sleeping hoppers
+                 if (org.bukkit.craftbukkit.HlcyBlockRecorder.active && this.level.dimension() == Level.OVERWORLD) org.bukkit.craftbukkit.HlcyBlockRecorder.add(pos.asLong(), state); // Halcyon - fight replay
+                 Block block = state.getBlock();
+-                if (this.hlcyReachesHeightmaps(i, y, i2)) { // Halcyon - faster block changes
+-                this.heightmaps.get(Heightmap.Types.MOTION_BLOCKING).update(i, y, i2, state);
+-                this.heightmaps.get(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES).update(i, y, i2, state);
+-                this.heightmaps.get(Heightmap.Types.OCEAN_FLOOR).update(i, y, i2, state);
+-                this.heightmaps.get(Heightmap.Types.WORLD_SURFACE).update(i, y, i2, state);
+-                } // Halcyon - faster block changes
++                this.hlcyUpdateHeightmaps(i, y, i2, state); // Halcyon - faster block changes
+                 boolean hasOnlyAir1 = section.hasOnlyAir();
+                 if (hasOnlyAir != hasOnlyAir1) {
+                     this.level.getChunkSource().getLightEngine().updateSectionStatus(pos, hasOnlyAir1);
+@@ -436,29 +431,7 @@ public class LevelChunk extends ChunkAccess implements ca.spottedleaf.moonrise.p
+                         state.onPlace(this.level, pos, blockState, flag1);
+                     }
+ 
+-                    if (state.hasBlockEntity()) {
+-                        BlockEntity blockEntity = this.getBlockEntity(pos, LevelChunk.EntityCreationType.CHECK);
+-                        if (blockEntity != null && !blockEntity.isValidBlockState(state)) {
+-                            LOGGER.warn(
+-                                "Found mismatched block entity @ {}: type = {}, state = {}",
+-                                pos,
+-                                blockEntity.getType().builtInRegistryHolder().key().location(),
+-                                state
+-                            );
+-                            this.removeBlockEntity(pos);
+-                            blockEntity = null;
+-                        }
+-
+-                        if (blockEntity == null) {
+-                            blockEntity = ((EntityBlock)block).newBlockEntity(pos, state);
+-                            if (blockEntity != null) {
+-                                this.addAndRegisterBlockEntity(blockEntity);
+-                            }
+-                        } else {
+-                            blockEntity.setBlockState(state);
+-                            this.updateBlockEntityTicker(blockEntity);
+-                        }
+-                    }
++                    if (state.hasBlockEntity()) this.hlcyPlacedBlockEntity(pos, state); // Halcyon - faster redstone: moved to a method
+ 
+                     this.markUnsaved();
+                     return blockState;
+@@ -467,30 +440,76 @@ public class LevelChunk extends ChunkAccess implements ca.spottedleaf.moonrise.p
+         }
+     }
+ 
+-    // Halcyon start - faster block changes: for each column the lowest of the four heightmaps. They do not react to a change more than one block below their top.
+-    private short[] hlcyTops;
+-    private int hlcyTopsFrom;
+-    private static final short HLCY_UNKNOWN = Short.MAX_VALUE;
++    // Halcyon start - faster redstone: the part of setBlockState for a block with a block entity
++    public void hlcyPlacedBlockEntity(BlockPos pos, BlockState state) {
++        BlockEntity blockEntity = this.getBlockEntity(pos, LevelChunk.EntityCreationType.CHECK);
++        if (blockEntity != null && !blockEntity.isValidBlockState(state)) {
++            LOGGER.warn(
++                "Found mismatched block entity @ {}: type = {}, state = {}",
++                pos,
++                blockEntity.getType().builtInRegistryHolder().key().location(),
++                state
++            );
++            this.removeBlockEntity(pos);
++            blockEntity = null;
++        }
++
++        if (blockEntity == null) {
++            blockEntity = ((EntityBlock)state.getBlock()).newBlockEntity(pos, state);
++            if (blockEntity != null) {
++                this.addAndRegisterBlockEntity(blockEntity);
++            }
++        } else {
++            blockEntity.setBlockState(state);
++            this.updateBlockEntityTicker(blockEntity);
++        }
++    }
++    // Halcyon end - faster redstone
++
++    // Halcyon start - faster block changes: the four heights of each column as plain numbers. Only setBlockState changes them one by one; whoever
++    // writes a whole heightmap counts hlcyHeightmapsWritten.
++    private static final Heightmap.Types[] HLCY_HEIGHTMAPS = {
++        Heightmap.Types.MOTION_BLOCKING, Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, Heightmap.Types.OCEAN_FLOOR, Heightmap.Types.WORLD_SURFACE
++    };
++    private short[] hlcyHeights; // z << 6 | x << 2 | heightmap
++    private int hlcyHeightsFrom;
+ 
+-    private boolean hlcyReachesHeightmaps(int x, int y, int z) {
+-        short[] tops = this.hlcyTops;
++    // Heightmap.update for all of them, with places in the chunk
++    public void hlcyUpdateHeightmaps(int x, int y, int z, BlockState state) {
++        short[] heights = this.hlcyHeights;
+         int written = this.hlcyHeightmapsWritten.get();
+-        if (tops == null || this.hlcyTopsFrom != written) {
+-            this.hlcyTops = tops = new short[256];
+-            java.util.Arrays.fill(tops, HLCY_UNKNOWN);
+-            this.hlcyTopsFrom = written;
++        if (heights == null || this.hlcyHeightsFrom != written) {
++            heights = new short[256 * 4];
++            for (int i = 0; i < heights.length; i++) heights[i] = (short) this.heightmaps.get(HLCY_HEIGHTMAPS[i & 3]).getFirstAvailable(i >> 2 & 15, i >> 6);
++            this.hlcyHeights = heights;
++            this.hlcyHeightsFrom = written;
+         }
+ 
+-        int column = z << 4 | x;
+-        if (tops[column] == HLCY_UNKNOWN) {
+-            tops[column] = (short) Math.min(
+-                Math.min(this.heightmaps.get(Heightmap.Types.MOTION_BLOCKING).getFirstAvailable(x, z), this.heightmaps.get(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES).getFirstAvailable(x, z)),
+-                Math.min(this.heightmaps.get(Heightmap.Types.OCEAN_FLOOR).getFirstAvailable(x, z), this.heightmaps.get(Heightmap.Types.WORLD_SURFACE).getFirstAvailable(x, z))
+-            );
++        int column = z << 6 | x << 2, lowered = 0;
++        for (int type = 0; type < 4; type++) {
++            int height = heights[column | type];
++            if (y < height - 1) continue;
++            if ((state.hlcyHeightmaps >> type & 1) == 0) {
++                if (y == height - 1) lowered |= 1 << type;
++            } else if (y >= height) {
++                this.hlcySetHeight(column | type, y + 1);
++            }
++        }
++        for (int below = y - 1; lowered != 0; below--) {
++            if ((below & 15) == 15 && below >= this.getMinY() && this.getSection(this.getSectionIndex(below)).hasOnlyAir()) {
++                below -= 15;
++                continue;
++            }
++            int found = below < this.getMinY() ? lowered : this.getBlockStateFinal(x, below, z).hlcyHeightmaps & lowered;
++            if (found == 0) continue;
++            for (int type = 0; type < 4; type++) if ((found >> type & 1) != 0) this.hlcySetHeight(column | type, below + 1);
++            lowered ^= found;
+         }
+-        if (y <= tops[column] - 2) return false;
+-        tops[column] = HLCY_UNKNOWN; // they may change now
+-        return true;
++    }
++
++    private void hlcySetHeight(int at, int height) {
++        this.hlcyHeights[at] = (short) height;
++        this.heightmaps.get(HLCY_HEIGHTMAPS[at & 3]).setHeight(at >> 2 & 15, at >> 6, height);
+     }
+     // Halcyon end - faster block changes
+ 
+@@ -519,6 +538,7 @@ public class LevelChunk extends ChunkAccess implements ca.spottedleaf.moonrise.p
+             blockEntity = this.blockEntities.get(pos);
+         }
+         // CraftBukkit end
++        if (blockEntity == null && this.level.hlcyMoving != 0 && (blockEntity = this.level.hlcyMovingAt(pos)) != null) return blockEntity; // Halcyon - faster redstone
+         if (blockEntity == null) {
+             CompoundTag compoundTag = this.pendingBlockEntities.remove(pos);
+             if (compoundTag != null) {
+@@ -566,7 +586,7 @@ public class LevelChunk extends ChunkAccess implements ca.spottedleaf.moonrise.p
+         if (index >= 0 && index < this.sections.length) this.sections[index].hlcyWatch((y & 15) << 8 | (z & 15) << 4 | x & 15);
+     }
+ 
+-    private void hlcyWakeHoppers(BlockPos pos) {
++    public void hlcyWakeHoppers(BlockPos pos) {
+         for (net.minecraft.core.Direction direction : HLCY_DIRECTIONS) {
+             BlockPos next = pos.relative(direction);
+             LevelChunk chunk = next.getX() >> 4 == this.locX && next.getZ() >> 4 == this.locZ ? this : this.level.getChunkIfLoaded(next.getX() >> 4, next.getZ() >> 4);
+@@ -577,13 +597,13 @@ public class LevelChunk extends ChunkAccess implements ca.spottedleaf.moonrise.p
+     // Halcyon end
+ 
+     // Halcyon start - area tick rates: the checks before a block entity tick, once per chunk and pass instead of per block entity
+-    private static final byte HLCY_NOT_TICKING = 0;
+-    private static final byte HLCY_TICKING = 1;
++    public static final byte HLCY_NOT_TICKING = 0;
++    public static final byte HLCY_TICKING = 1;
+     private static final byte HLCY_CHECK_EACH = 2; // the world border runs through the chunk
+     private long hlcyPass = -1L;
+     private byte hlcyPassResult;
+ 
+-    private byte hlcyTickingInPass(ServerLevel level, long pass) {
++    public byte hlcyTickingInPass(ServerLevel level, long pass) {
+         if (this.hlcyPass != pass) {
+             this.hlcyPass = pass;
+             long key = this.chunkPos.toLong();
+@@ -598,6 +618,28 @@ public class LevelChunk extends ChunkAccess implements ca.spottedleaf.moonrise.p
+     }
+     // Halcyon end
+ 
++    // Halcyon start - faster redstone: a block in motion that so far only a HlcyRedstone knows
++    public boolean hlcyCanHide(BlockPos pos) {
++        return this.loaded && this.pendingBlockEntities.isEmpty() && !this.blockEntities.containsKey(pos);
++    }
++
++    // As if it had been added with addAndRegisterBlockEntity. Returns its ticker, which has to get into the list
++    public TickingBlockEntity hlcyShare(net.minecraft.world.level.block.piston.PistonMovingBlockEntity moving) {
++        this.blockEntities.put(moving.getBlockPos(), moving);
++        LevelChunk.RebindableTickingBlockEntityWrapper ticker = new LevelChunk.RebindableTickingBlockEntityWrapper(
++            this.createTicker(moving, net.minecraft.world.level.block.piston.PistonMovingBlockEntity::tick)
++        );
++        this.tickersInLevel.put(moving.getBlockPos(), ticker);
++        return ticker;
++    }
++
++    @Override
++    public java.util.Set<BlockPos> getBlockEntitiesPos() {
++        this.level.hlcyShareMoving();
++        return super.getBlockEntitiesPos();
++    }
++    // Halcyon end - faster redstone
++
+     boolean isTicking(BlockPos pos) {
+         return this.level.getWorldBorder().isWithinBounds(pos)
+             && (
+@@ -609,6 +651,7 @@ public class LevelChunk extends ChunkAccess implements ca.spottedleaf.moonrise.p
+     @Override
+     public void setBlockEntity(BlockEntity blockEntity) {
+         BlockPos blockPos = blockEntity.getBlockPos();
++        if (this.level.hlcyMoving != 0) this.level.hlcyShareMovingAt(blockPos); // Halcyon - faster redstone
+         BlockState blockState = this.getBlockState(blockPos);
+         if (!blockState.hasBlockEntity()) {
+             // Paper start - ServerExceptionEvent
+@@ -664,6 +707,7 @@ public class LevelChunk extends ChunkAccess implements ca.spottedleaf.moonrise.p
+     @Override
+     public void removeBlockEntity(BlockPos pos) {
+         if (this.isInLevel()) {
++            if (this.level.hlcyMoving != 0) this.level.hlcyShareMovingAt(pos); // Halcyon - faster redstone
+             BlockEntity blockEntity = this.blockEntities.remove(pos);
+             // CraftBukkit start - SPIGOT-5561: Also remove from pending map
+             if (!this.pendingBlockEntities.isEmpty()) {
+@@ -840,6 +884,7 @@ public class LevelChunk extends ChunkAccess implements ca.spottedleaf.moonrise.p
+     }
+ 
+     public Map<BlockPos, BlockEntity> getBlockEntities() {
++        this.level.hlcyShareMoving(); // Halcyon - faster redstone
+         return this.blockEntities;
+     }
+ 
+@@ -984,6 +1029,15 @@ public class LevelChunk extends ChunkAccess implements ca.spottedleaf.moonrise.p
+         return new LevelChunk.BoundTickingBlockEntity<>(blockEntity, ticker);
+     }
+ 
++    public void hlcyTickFailed(BlockPos pos, Throwable var5) { // Halcyon
++        // Paper start - Prevent block entity and entity crashes
++        final String msg = String.format("BlockEntity threw exception at %s:%s,%s,%s", this.getLevel().getWorld().getName(), pos.getX(), pos.getY(), pos.getZ());
++        net.minecraft.server.MinecraftServer.LOGGER.error(msg, var5);
++        this.level.getCraftServer().getPluginManager().callEvent(new com.destroystokyo.paper.event.server.ServerExceptionEvent(new com.destroystokyo.paper.exception.ServerInternalException(msg, var5))); // Paper - ServerExceptionEvent
++        this.removeBlockEntity(pos);
++        // Paper end - Prevent block entity and entity crashes
++    }
++
+     class BoundTickingBlockEntity<T extends BlockEntity> implements TickingBlockEntity {
+         private final T blockEntity;
+         private final BlockEntityTicker<T> ticker;
+@@ -1052,12 +1106,7 @@ public class LevelChunk extends ChunkAccess implements ca.spottedleaf.moonrise.p
+         }
+ 
+         private void hlcyTickFailed(Throwable var5) { // Halcyon
+-            // Paper start - Prevent block entity and entity crashes
+-            final String msg = String.format("BlockEntity threw exception at %s:%s,%s,%s", LevelChunk.this.getLevel().getWorld().getName(), this.getPos().getX(), this.getPos().getY(), this.getPos().getZ());
+-            net.minecraft.server.MinecraftServer.LOGGER.error(msg, var5);
+-            net.minecraft.world.level.chunk.LevelChunk.this.level.getCraftServer().getPluginManager().callEvent(new com.destroystokyo.paper.event.server.ServerExceptionEvent(new com.destroystokyo.paper.exception.ServerInternalException(msg, var5))); // Paper - ServerExceptionEvent
+-            LevelChunk.this.removeBlockEntity(this.getPos());
+-            // Paper end - Prevent block entity and entity crashes
++            LevelChunk.this.hlcyTickFailed(this.getPos(), var5);
+         }
+ 
+         @Override
+diff --git a/net/minecraft/world/level/chunk/LevelChunkSection.java b/net/minecraft/world/level/chunk/LevelChunkSection.java
+index d18648d10b5a3ed879eca8df9062a7eb36cfabb6..df08df59d19d7f7260d358639a9e632ee8a2085e 100644
+--- a/net/minecraft/world/level/chunk/LevelChunkSection.java
++++ b/net/minecraft/world/level/chunk/LevelChunkSection.java
+@@ -91,18 +91,31 @@ public class LevelChunkSection implements ca.spottedleaf.moonrise.patches.block_
+         return this.hlcyStates;
+     }
+ 
++    // the plain array, made now if there is none
++    public final BlockState[] hlcyArray() {
++        BlockState[] states = this.hlcyStates;
++        if (states == null) {
++            states = new BlockState[SECTION_SIZE];
++            this.states.hlcyMirrorTo(states);
++            java.lang.invoke.VarHandle.releaseFence(); // other threads may read it too
++            this.hlcyStates = states;
++        }
++        return states;
++    }
++
++    // BlockState.hlcyFlags of the same blocks
++    public final int[] hlcyFlags() {
++        this.hlcyArray();
++        return this.states.hlcyFlags();
++    }
++
+     private BlockState hlcyGetPacked(int index) {
+         if (++this.hlcyReads >= SECTION_SIZE) {
+             this.hlcyReads = 0;
+             long now = System.nanoTime();
+             boolean often = now - this.hlcyReadsSince < 1_000_000_000L;
+             this.hlcyReadsSince = now;
+-            if (often && !this.isClient && ca.spottedleaf.moonrise.common.util.TickThread.isTickThread()) {
+-                BlockState[] states = new BlockState[SECTION_SIZE];
+-                this.states.hlcyMirrorTo(states);
+-                java.lang.invoke.VarHandle.releaseFence(); // other threads may read it too
+-                this.hlcyStates = states;
+-            }
++            if (often && !this.isClient && ca.spottedleaf.moonrise.common.util.TickThread.isTickThread()) this.hlcyArray();
+         }
+         return this.states.get(index);
+     }
+@@ -116,7 +129,7 @@ public class LevelChunkSection implements ca.spottedleaf.moonrise.patches.block_
+         this.hlcyWatched[index >> 6] |= 1L << index;
+     }
+ 
+-    final boolean hlcyUnwatch(int index) {
++    public final boolean hlcyUnwatch(int index) {
+         long[] watched = this.hlcyWatched;
+         if (watched == null || (watched[index >> 6] >> index & 1L) == 0L) return false;
+         watched[index >> 6] &= ~(1L << index);
+diff --git a/net/minecraft/world/level/chunk/PalettedContainer.java b/net/minecraft/world/level/chunk/PalettedContainer.java
+index e38bd030ae229fc6db78a8ebfe4d7a737851156d..0b68353a700c31cabcc2e9b282aa45a68374ec99 100644
+--- a/net/minecraft/world/level/chunk/PalettedContainer.java
++++ b/net/minecraft/world/level/chunk/PalettedContainer.java
+@@ -228,6 +228,7 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
+             this.data.storage.set(index, id);
+             final T before = mirror[index];
+             mirror[index] = state;
++            if (this.hlcyFlags != null) this.hlcyFlags[index] = ((net.minecraft.world.level.block.state.BlockState) state).hlcyFlags;
+             return before;
+         }
+         // Halcyon end - faster block access
+@@ -252,7 +253,10 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
+     private void set(int index, T state) {
+         int i = this.data.palette.idFor(state);
+         this.data.storage.set(index, i);
+-        if (this.hlcyMirror != null) this.hlcyMirror[index] = state; // Halcyon - faster block access
++        // Halcyon start - faster block access
++        if (this.hlcyMirror != null) this.hlcyMirror[index] = state;
++        if (this.hlcyFlags != null) this.hlcyFlags[index] = ((net.minecraft.world.level.block.state.BlockState) state).hlcyFlags;
++        // Halcyon end
+     }
+ 
+     @Override
+@@ -262,6 +266,7 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
+ 
+     // Halcyon start - faster block access: a plain array with the same contents, see LevelChunkSection
+     private T @org.jetbrains.annotations.Nullable [] hlcyMirror;
++    private int @org.jetbrains.annotations.Nullable [] hlcyFlags; // BlockState.hlcyFlags of each, for HlcyRedstone
+ 
+     // the places of the last states in this palette, where one never moves
+     private @org.jetbrains.annotations.Nullable Palette<T> hlcyIdsOf;
+@@ -285,11 +290,24 @@ public class PalettedContainer<T> implements PaletteResize<T>, PalettedContainer
+     synchronized void hlcyMirrorTo(final T[] mirror) {
+         final PalettedContainer.Data<T> data = this.data;
+         for (int i = 0; i < mirror.length; i++) mirror[i] = this.readPalette(data, data.storage.get(i));
++        java.lang.invoke.VarHandle.releaseFence(); // other threads may read it too
+         this.hlcyMirror = mirror;
+     }
++
++    // only with the plain array
++    synchronized int[] hlcyFlags() {
++        if (this.hlcyFlags == null) {
++            final int[] flags = new int[this.hlcyMirror.length];
++            for (int i = 0; i < flags.length; i++) flags[i] = ((net.minecraft.world.level.block.state.BlockState) this.hlcyMirror[i]).hlcyFlags;
++            this.hlcyFlags = flags;
++        }
++        return this.hlcyFlags;
++    }
+     // Halcyon end
+ 
+     public T get(int index) { // Paper - public
++        final T[] mirror = this.hlcyMirror; // Halcyon - faster block access
++        if (mirror != null) return mirror[index]; // Halcyon - faster block access
+         // Paper start - optimise palette reads
+         final PalettedContainer.Data<T> data = this.data;
+         return this.readPalette(data, data.storage.get(index));
+diff --git a/net/minecraft/world/level/gameevent/BlockPositionSource.java b/net/minecraft/world/level/gameevent/BlockPositionSource.java
+index 89378b4c91a36d099696f557d875ed0a1562b4dd..9e021f5e0dd4fb824ac8642d674fc5cda3b47cc6 100644
+--- a/net/minecraft/world/level/gameevent/BlockPositionSource.java
++++ b/net/minecraft/world/level/gameevent/BlockPositionSource.java
+@@ -22,6 +22,10 @@ public class BlockPositionSource implements PositionSource {
+         this.pos = pos;
+     }
+ 
++    public BlockPos hlcyPos() { // Halcyon - faster block changes
++        return this.pos;
++    }
++
+     @Override
+     public Optional<Vec3> getPosition(Level level) {
+         return Optional.of(Vec3.atCenterOf(this.pos));
+diff --git a/net/minecraft/world/level/gameevent/EuclideanGameEventListenerRegistry.java b/net/minecraft/world/level/gameevent/EuclideanGameEventListenerRegistry.java
+index ba5105647ae0392cb4d0a47ace96d5434bda09a6..f39fcc824805b28008758d2e3ea26021ee061fb7 100644
+--- a/net/minecraft/world/level/gameevent/EuclideanGameEventListenerRegistry.java
++++ b/net/minecraft/world/level/gameevent/EuclideanGameEventListenerRegistry.java
+@@ -34,7 +34,10 @@ public class EuclideanGameEventListenerRegistry implements GameEventListenerRegi
+ 
+     @Override
+     public void register(GameEventListener listener) {
+-        this.level.hlcyGameEventListeners = true; // Halcyon
++        // Halcyon start - faster block changes
++        this.level.hlcyGameEventListeners = true;
++        this.level.hlcyListenersChanged++;
++        // Halcyon end - faster block changes
+         if (this.processing) {
+             this.listenersToAdd.add(listener);
+         } else {
+@@ -57,6 +60,19 @@ public class EuclideanGameEventListenerRegistry implements GameEventListenerRegi
+         }
+     }
+ 
++    // Halcyon start - faster block changes
++    // Whether visitInRangeListeners may do something for an event in this block
++    boolean hlcyMayVisit(BlockPos pos) {
++        if (!this.listenersToAdd.isEmpty() || !this.listenersToRemove.isEmpty()) return true;
++        for (int i = 0; i < this.listeners.size(); i++) {
++            GameEventListener listener = this.listeners.get(i);
++            int radius = listener.getListenerRadius();
++            if (!(listener.getListenerSource() instanceof BlockPositionSource source) || source.hlcyPos().distSqr(pos) <= radius * radius) return true;
++        }
++        return false;
++    }
++    // Halcyon end - faster block changes
++
+     @Override
+     public boolean visitInRangeListeners(Holder<GameEvent> gameEvent, Vec3 pos, GameEvent.Context context, GameEventListenerRegistry.ListenerVisitor visitor) {
+         if (this.listeners.isEmpty() && this.listenersToAdd.isEmpty() && this.listenersToRemove.isEmpty()) return false; // Halcyon - faster block changes
+@@ -83,6 +99,7 @@ public class EuclideanGameEventListenerRegistry implements GameEventListenerRegi
+         }
+ 
+         if (!this.listenersToAdd.isEmpty()) {
++            this.level.hlcyListenersChanged++; // Halcyon - faster block changes
+             this.listeners.addAll(this.listenersToAdd);
+             this.listenersToAdd.clear();
+         }
+diff --git a/net/minecraft/world/level/gameevent/GameEventDispatcher.java b/net/minecraft/world/level/gameevent/GameEventDispatcher.java
+index 6c3dec7965959059fe17f810bad9dc7af843bfcc..e034e3e0e49f96d4e97a16a26b375a0b37f61452 100644
+--- a/net/minecraft/world/level/gameevent/GameEventDispatcher.java
++++ b/net/minecraft/world/level/gameevent/GameEventDispatcher.java
+@@ -18,6 +18,38 @@ public class GameEventDispatcher {
+         this.level = level;
+     }
+ 
++    // Halcyon start - faster block changes: the listeners around each section with events, looked up again when a listener or a chunk comes or goes
++    private static final int HLCY_RADIUS = 16;
++    private final it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<EuclideanGameEventListenerRegistry[]> hlcyAround = new it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<>();
++    private int hlcyAroundFrom;
++
++    private boolean hlcyNobodyHears(BlockPos pos, int notificationRadius) {
++        if (notificationRadius > HLCY_RADIUS) return false;
++        if (this.hlcyAroundFrom != this.level.hlcyListenersChanged) {
++            this.hlcyAroundFrom = this.level.hlcyListenersChanged;
++            this.hlcyAround.clear();
++        }
++        long section = SectionPos.asLong(pos);
++        EuclideanGameEventListenerRegistry[] around = this.hlcyAround.get(section);
++        if (around == null) this.hlcyAround.put(section, around = this.hlcyListenersAround(SectionPos.of(section)));
++        for (EuclideanGameEventListenerRegistry registry : around) if (registry.hlcyMayVisit(pos)) return false;
++        return true;
++    }
++
++    private EuclideanGameEventListenerRegistry[] hlcyListenersAround(SectionPos section) {
++        List<EuclideanGameEventListenerRegistry> around = new ArrayList<>();
++        for (int x = section.x() - 1; x <= section.x() + 1; x++) {
++            for (int z = section.z() - 1; z <= section.z() + 1; z++) {
++                if (!(this.level.getChunkIfLoadedImmediately(x, z) instanceof net.minecraft.world.level.chunk.LevelChunk chunk) || !chunk.hlcyHasGameEventListeners()) continue;
++                for (int y = section.y() - 1; y <= section.y() + 1; y++) {
++                    if (chunk.getListenerRegistry(y) instanceof EuclideanGameEventListenerRegistry registry && !registry.isEmpty()) around.add(registry);
++                }
++            }
++        }
++        return around.toArray(EuclideanGameEventListenerRegistry[]::new);
++    }
++    // Halcyon end - faster block changes
++
+     public void post(Holder<GameEvent> gameEvent, Vec3 pos, GameEvent.Context context) {
+         int notificationRadius = gameEvent.value().notificationRadius();
+         BlockPos blockPos = BlockPos.containing(pos);
+@@ -32,7 +64,7 @@ public class GameEventDispatcher {
+         notificationRadius = apiEvent.getRadius();
+         } // Halcyon
+         // CraftBukkit end
+-        if (!this.level.hlcyGameEventListeners) return; // Halcyon - faster block changes: the sections around have no listeners
++        if (!this.level.hlcyGameEventListeners || this.hlcyNobodyHears(blockPos, notificationRadius)) return; // Halcyon - faster block changes
+         int sectionPosCoord = SectionPos.blockToSectionCoord(blockPos.getX() - notificationRadius);
+         int sectionPosCoord1 = SectionPos.blockToSectionCoord(blockPos.getY() - notificationRadius);
+         int sectionPosCoord2 = SectionPos.blockToSectionCoord(blockPos.getZ() - notificationRadius);
+diff --git a/net/minecraft/world/level/levelgen/Heightmap.java b/net/minecraft/world/level/levelgen/Heightmap.java
+index 3dd08b0ebf9254d5cac24ec900885d1238bc4e3b..a7ae400b4b6473e49a1862fd228577f4e3130d34 100644
+--- a/net/minecraft/world/level/levelgen/Heightmap.java
++++ b/net/minecraft/world/level/levelgen/Heightmap.java
+@@ -120,7 +120,7 @@ public class Heightmap {
+         return this.data.get(index) + this.chunk.getMinY();
+     }
+ 
+-    private void setHeight(int x, int z, int value) {
++    public void setHeight(int x, int z, int value) { // Halcyon - faster block changes: public
+         this.data.set(getIndex(x, z), value - this.chunk.getMinY());
+     }
+ 
+diff --git a/net/minecraft/world/level/redstone/CollectingNeighborUpdater.java b/net/minecraft/world/level/redstone/CollectingNeighborUpdater.java
+index 35d59dfadbdb53d193f48f11d63deff272edc909..32c7d7d1cfe973ebcb321137470e43bf317f7422 100644
+--- a/net/minecraft/world/level/redstone/CollectingNeighborUpdater.java
++++ b/net/minecraft/world/level/redstone/CollectingNeighborUpdater.java
+@@ -21,14 +21,29 @@ public class CollectingNeighborUpdater implements NeighborUpdater {
+     private final ArrayDeque<CollectingNeighborUpdater.NeighborUpdates> stack = new ArrayDeque<>();
+     private final List<CollectingNeighborUpdater.NeighborUpdates> addedThisLayer = new ArrayList<>();
+     private int count = 0;
++    public @Nullable net.minecraft.server.level.HlcyRedstone hlcyRedstone; // Halcyon - faster redstone: takes all updates while it is set
+ 
+     public CollectingNeighborUpdater(Level level, int maxChainedNeighborUpdates) {
+         this.level = level;
+         this.maxChainedNeighborUpdates = maxChainedNeighborUpdates;
+     }
+ 
++    // Halcyon start - faster redstone
++    public boolean hlcyIsUpdating() {
++        return this.count != 0;
++    }
++
++    public int hlcyMaxUpdates() {
++        return this.maxChainedNeighborUpdates;
++    }
++    // Halcyon end - faster redstone
++
+     @Override
+     public void shapeUpdate(Direction direction, BlockState state, BlockPos pos, BlockPos neighborPos, int flags, int recursionLevel) {
++        if (this.hlcyRedstone != null) { // Halcyon - faster redstone
++            this.hlcyRedstone.shapeUpdate(direction, state, pos, neighborPos, flags, recursionLevel);
++            return;
++        }
+         // Halcyon start - faster redstone
+         if (this.startNow()) {
+             try {
+@@ -50,6 +65,10 @@ public class CollectingNeighborUpdater implements NeighborUpdater {
+ 
+     @Override
+     public void neighborChanged(BlockPos pos, Block neighborBlock, @Nullable Orientation orientation) {
++        if (this.hlcyRedstone != null) { // Halcyon - faster redstone
++            this.hlcyRedstone.neighborChanged(pos, neighborBlock);
++            return;
++        }
+         // Halcyon start - faster redstone
+         if (this.startNow()) {
+             try {
+@@ -68,11 +87,19 @@ public class CollectingNeighborUpdater implements NeighborUpdater {
+ 
+     @Override
+     public void neighborChanged(BlockState state, BlockPos pos, Block neighborBlock, @Nullable Orientation orientation, boolean movedByPiston) {
++        if (this.hlcyRedstone != null) { // Halcyon - faster redstone
++            this.hlcyRedstone.neighborChanged(state, pos, neighborBlock, movedByPiston);
++            return;
++        }
+         this.addAndRun(pos, new CollectingNeighborUpdater.FullNeighborUpdate(state, pos.immutable(), neighborBlock, orientation, movedByPiston));
+     }
+ 
+     @Override
+     public void updateNeighborsAtExceptFromFacing(BlockPos pos, Block block, @Nullable Direction facing, @Nullable Orientation orientation) {
++        if (this.hlcyRedstone != null) { // Halcyon - faster redstone
++            this.hlcyRedstone.updateNeighborsAtExceptFromFacing(pos, block, facing);
++            return;
++        }
+         // Halcyon start - faster redstone
+         CollectingNeighborUpdater.MultiNeighborUpdate updates = new CollectingNeighborUpdater.MultiNeighborUpdate(pos.immutable(), block, orientation, facing);
+         if (this.startNow()) {
+@@ -95,6 +122,10 @@ public class CollectingNeighborUpdater implements NeighborUpdater {
+ 
+     // Halcyon start - faster redstone: the shape updates around a changed block; most neighbors do not react, so they are only looked at
+     public void shapeUpdates(BlockState state, BlockPos pos, int flags, int recursionLevel) {
++        if (this.hlcyRedstone != null) { // Halcyon - faster redstone
++            this.hlcyRedstone.shapeUpdates(state, pos, flags, recursionLevel);
++            return;
++        }
+         Direction[] order = net.minecraft.world.level.block.state.BlockBehaviour.UPDATE_SHAPE_ORDER;
+         if (this.count == 0 && this.maxChainedNeighborUpdates != 0) {
+             for (int i = nextShapeUpdate(this.level, pos, 0); i < order.length; i = nextShapeUpdate(this.level, pos, i + 1)) {
+diff --git a/net/minecraft/world/ticks/HlcyTickQueue.java b/net/minecraft/world/ticks/HlcyTickQueue.java
+index 5a625a453a60785e78a3eb5bc0f53e6bd6d2e4c4..94da632233754d356bfea01598be396492620519 100644
+--- a/net/minecraft/world/ticks/HlcyTickQueue.java
++++ b/net/minecraft/world/ticks/HlcyTickQueue.java
+@@ -7,59 +7,71 @@ import java.util.function.Consumer;
+ import java.util.function.Predicate;
+ import javax.annotation.Nullable;
+ 
+-// Halcyon - faster redstone: a java.util.PriorityQueue with ScheduledTick.DRAIN_ORDER that compares numbers lying next to each other instead of
+-// looking into the ticks. After each call every tick has the same place as it would have there, because ticks are saved in that order.
++// Halcyon - faster redstone: the waiting ticks of a chunk. Always has the ticks in the same places as a java.util.PriorityQueue with
++// ScheduledTick.DRAIN_ORDER, because chunks are saved in that order and it decides which ones come first after loading. Compares and moves
++// plain numbers instead of the ticks.
+ final class HlcyTickQueue<T> extends java.util.AbstractCollection<ScheduledTick<T>> {
+     @SuppressWarnings("unchecked")
+     private ScheduledTick<T>[] ticks = new ScheduledTick[16];
+-    private long[] keys = new long[32]; // for each tick when it is due, then priority and order
++    private int[] slots = numbers(new int[16], 0); // the heap: where its ticks are in the array above, then the free places there
++    private long[] keys = new long[32]; // for each one in the heap when it is due, then priority and order
+     private int size;
+ 
++    private static int[] numbers(int[] slots, int from) {
++        for (int i = from; i < slots.length; i++) slots[i] = i;
++        return slots;
++    }
++
+     private static long order(ScheduledTick<?> tick) {
+         return ((long) tick.priority().ordinal() << 60) + tick.subTickOrder();
+     }
+ 
+     @Nullable
+     ScheduledTick<T> peek() {
+-        return this.ticks[0];
++        return this.size == 0 ? null : this.ticks[this.slots[0]];
+     }
+ 
+     @Override
+     public boolean add(ScheduledTick<T> tick) {
+-        if (this.size == this.ticks.length) {
+-            this.ticks = Arrays.copyOf(this.ticks, this.size * 2);
+-            this.keys = Arrays.copyOf(this.keys, this.size * 4);
++        int size = this.size;
++        if (size == this.ticks.length) {
++            this.ticks = Arrays.copyOf(this.ticks, size * 2);
++            this.slots = numbers(Arrays.copyOf(this.slots, size * 2), size);
++            this.keys = Arrays.copyOf(this.keys, size * 4);
+         }
+-        this.siftUp(this.size++, tick, tick.triggerTick(), order(tick));
++        int slot = this.slots[size];
++        this.ticks[slot] = tick;
++        this.siftUp(size, slot, tick.triggerTick(), order(tick));
++        this.size = size + 1;
+         return true;
+     }
+ 
+     @Nullable
+     ScheduledTick<T> poll() {
+-        ScheduledTick<T> first = this.ticks[0];
++        ScheduledTick<T> first = this.peek();
+         if (first != null) this.removeAt(0);
+         return first;
+     }
+ 
+-    private void put(int place, ScheduledTick<T> tick, long due, long order) {
+-        this.ticks[place] = tick;
++    private void put(int place, int slot, long due, long order) {
++        this.slots[place] = slot;
+         this.keys[place * 2] = due;
+         this.keys[place * 2 + 1] = order;
+     }
+ 
+-    private void siftUp(int place, ScheduledTick<T> tick, long due, long order) {
++    private void siftUp(int place, int slot, long due, long order) {
+         long[] keys = this.keys;
+         while (place > 0) {
+             int parent = place - 1 >>> 1;
+             long parentDue = keys[parent * 2], parentOrder = keys[parent * 2 + 1];
+             if (due > parentDue || due == parentDue && order >= parentOrder) break;
+-            this.put(place, this.ticks[parent], parentDue, parentOrder);
++            this.put(place, this.slots[parent], parentDue, parentOrder);
+             place = parent;
+         }
+-        this.put(place, tick, due, order);
++        this.put(place, slot, due, order);
+     }
+ 
+-    private void siftDown(int place, ScheduledTick<T> tick, long due, long order) {
++    private void siftDown(int place, int slot, long due, long order) {
+         long[] keys = this.keys;
+         int half = this.size >>> 1;
+         while (place < half) {
+@@ -71,31 +83,32 @@ final class HlcyTickQueue<T> extends java.util.AbstractCollection<ScheduledTick<
+                 childOrder = keys[child * 2 + 1];
+             }
+             if (due < childDue || due == childDue && order <= childOrder) break;
+-            this.put(place, this.ticks[child], childDue, childOrder);
++            this.put(place, this.slots[child], childDue, childOrder);
+             place = child;
+         }
+-        this.put(place, tick, due, order);
++        this.put(place, slot, due, order);
+     }
+ 
+     // Returns the tick that took the place if it moved on to one before it, else null
+     @Nullable
+     private ScheduledTick<T> removeAt(int place) {
+         int last = --this.size;
+-        ScheduledTick<T> moved = this.ticks[last];
+-        long due = this.keys[last * 2], order = this.keys[last * 2 + 1];
+-        this.ticks[last] = null;
++        int removed = this.slots[place], moved = this.slots[last];
++        this.ticks[removed] = null;
++        this.slots[last] = removed; // free now
+         if (last == place) return null;
++        long due = this.keys[last * 2], order = this.keys[last * 2 + 1];
+         this.siftDown(place, moved, due, order);
+-        if (this.ticks[place] != moved) return null;
++        if (this.slots[place] != moved) return null;
+         this.siftUp(place, moved, due, order);
+-        return this.ticks[place] != moved ? moved : null;
++        return this.slots[place] != moved ? this.ticks[moved] : null;
+     }
+ 
+     // Same order as with remove() of an iterator there
+     void removeIf(Predicate<ScheduledTick<T>> predicate, Consumer<ScheduledTick<T>> removed) {
+         ArrayDeque<ScheduledTick<T>> later = new ArrayDeque<>();
+         for (int i = 0; i < this.size; ) {
+-            ScheduledTick<T> tick = this.ticks[i];
++            ScheduledTick<T> tick = this.ticks[this.slots[i]];
+             if (!predicate.test(tick)) {
+                 i++;
+                 continue;
+@@ -109,7 +122,9 @@ final class HlcyTickQueue<T> extends java.util.AbstractCollection<ScheduledTick<
+         }
+         for (ScheduledTick<T> tick : later) {
+             if (!predicate.test(tick)) continue;
+-            this.removeAt(Arrays.asList(this.ticks).indexOf(tick));
++            int place = 0;
++            while (this.ticks[this.slots[place]] != tick) place++;
++            this.removeAt(place);
+             removed.accept(tick);
+         }
+     }
+@@ -121,6 +136,6 @@ final class HlcyTickQueue<T> extends java.util.AbstractCollection<ScheduledTick<
+ 
+     @Override
+     public Iterator<ScheduledTick<T>> iterator() {
+-        return Arrays.asList(this.ticks).subList(0, this.size).iterator();
++        return Arrays.stream(this.slots, 0, this.size).mapToObj(slot -> this.ticks[slot]).iterator();
+     }
+ }
+diff --git a/net/minecraft/world/ticks/HlcyTickSet.java b/net/minecraft/world/ticks/HlcyTickSet.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..3c41f2f4de91ae7738d75a3bd0d43bd12a76aca7
+--- /dev/null
++++ b/net/minecraft/world/ticks/HlcyTickSet.java
+@@ -0,0 +1,72 @@
++package net.minecraft.world.ticks;
++
++import java.util.Arrays;
++import net.minecraft.core.BlockPos;
++
++// Halcyon - faster redstone: which blocks (or fluids) have a tick at which place, like a hash set with ScheduledTick.UNIQUE_TICK_HASH
++final class HlcyTickSet {
++    private static final long FREE = Long.MIN_VALUE; // too far away for a block
++    private long[] places = free(32);
++    private Object[] types = new Object[32]; // also where nothing is anymore: mostly the same type comes back
++    private int size;
++
++    private static long[] free(int length) {
++        long[] places = new long[length];
++        Arrays.fill(places, FREE);
++        return places;
++    }
++
++    private int home(long place) {
++        return (int) (place * 0x9E3779B97F4A7C15L >>> 32) & this.places.length - 1;
++    }
++
++    private int next(int at) {
++        return at + 1 & this.places.length - 1;
++    }
++
++    // Where it is, or the free place for it
++    private int find(long place, Object type) {
++        int at = this.home(place);
++        while (this.places[at] != FREE && (this.places[at] != place || this.types[at] != type)) at = this.next(at);
++        return at;
++    }
++
++    private void put(int at, long place, Object type) {
++        this.places[at] = place;
++        if (this.types[at] != type) this.types[at] = type;
++    }
++
++    boolean contains(BlockPos pos, Object type) {
++        return this.size != 0 && this.places[this.find(pos.asLong(), type)] != FREE;
++    }
++
++    boolean add(BlockPos pos, Object type) {
++        long place = pos.asLong();
++        int at = this.find(place, type);
++        if (this.places[at] != FREE) return false;
++        this.put(at, place, type);
++        if (++this.size > this.places.length >> 1) this.grow();
++        return true;
++    }
++
++    private void grow() {
++        long[] places = this.places;
++        Object[] types = this.types;
++        this.places = free(places.length * 2);
++        this.types = new Object[places.length * 2];
++        for (int i = 0; i < places.length; i++) if (places[i] != FREE) this.put(this.find(places[i], types[i]), places[i], types[i]);
++    }
++
++    void remove(BlockPos pos, Object type) {
++        int hole = this.find(pos.asLong(), type);
++        if (this.places[hole] == FREE) return;
++        this.size--;
++        int last = this.places.length - 1;
++        for (int at = this.next(hole); this.places[at] != FREE; at = this.next(at)) {
++            if ((at - this.home(this.places[at]) & last) < (at - hole & last)) continue; // would not be found there
++            this.put(hole, this.places[at], this.types[at]);
++            hole = at;
++        }
++        this.places[hole] = FREE;
++    }
++}
+diff --git a/net/minecraft/world/ticks/LevelChunkTicks.java b/net/minecraft/world/ticks/LevelChunkTicks.java
+index f0c632bd9ba252469ffcdefa3c2a6654aa715d97..63db4246d976c49bf711858825e8e5a19d92f1cd 100644
+--- a/net/minecraft/world/ticks/LevelChunkTicks.java
++++ b/net/minecraft/world/ticks/LevelChunkTicks.java
+@@ -14,7 +14,7 @@ public class LevelChunkTicks<T> implements SerializableTickContainer<T>, TickCon
+     private final HlcyTickQueue<T> tickQueue = new HlcyTickQueue<>(); // Halcyon - faster redstone
+     @Nullable
+     private List<SavedTick<T>> pendingTicks;
+-    private final Set<ScheduledTick<?>> ticksPerPosition = new ObjectOpenCustomHashSet<>(ScheduledTick.UNIQUE_TICK_HASH);
++    private final HlcyTickSet ticksPerPosition = new HlcyTickSet(); // Halcyon - faster redstone
+     @Nullable
+     private BiConsumer<LevelChunkTicks<T>, ScheduledTick<T>> onTickAdded;
+ 
+@@ -49,7 +49,7 @@ public class LevelChunkTicks<T> implements SerializableTickContainer<T>, TickCon
+         this.pendingTicks = pendingTicks;
+ 
+         for (SavedTick<T> savedTick : pendingTicks) {
+-            this.ticksPerPosition.add(ScheduledTick.probe(savedTick.type(), savedTick.pos()));
++            this.ticksPerPosition.add(savedTick.pos(), savedTick.type()); // Halcyon - faster redstone
+         }
+     }
+ 
+@@ -66,7 +66,7 @@ public class LevelChunkTicks<T> implements SerializableTickContainer<T>, TickCon
+     public ScheduledTick<T> poll() {
+         ScheduledTick<T> scheduledTick = this.tickQueue.poll();
+         if (scheduledTick != null) {
+-            this.ticksPerPosition.remove(scheduledTick); this.dirty = true; // Paper - rewrite chunk system
++            this.ticksPerPosition.remove(scheduledTick.pos(), scheduledTick.type()); this.dirty = true; // Paper - rewrite chunk system // Halcyon - faster redstone
+         }
+ 
+         return scheduledTick;
+@@ -79,7 +79,7 @@ public class LevelChunkTicks<T> implements SerializableTickContainer<T>, TickCon
+     }
+ 
+     boolean hlcySchedule(ScheduledTick<T> tick) {
+-        if (this.ticksPerPosition.add(tick)) {
++        if (this.ticksPerPosition.add(tick.pos(), tick.type())) {
+             this.scheduleUnchecked(tick); this.dirty = true; // Paper - rewrite chunk system
+             return true;
+         }
+@@ -96,14 +96,14 @@ public class LevelChunkTicks<T> implements SerializableTickContainer<T>, TickCon
+ 
+     @Override
+     public boolean hasScheduledTick(BlockPos pos, T type) {
+-        return this.ticksPerPosition.contains(ScheduledTick.probe(type, pos));
++        return this.ticksPerPosition.contains(pos, type); // Halcyon - faster redstone
+     }
+ 
+     public void removeIf(Predicate<ScheduledTick<T>> predicate) {
+         // Halcyon start - faster redstone
+         this.tickQueue.removeIf(predicate, scheduledTick -> {
+             this.dirty = true; // Paper - rewrite chunk system
+-            this.ticksPerPosition.remove(scheduledTick);
++            this.ticksPerPosition.remove(scheduledTick.pos(), scheduledTick.type());
+         });
+         // Halcyon end - faster redstone
+     }
+diff --git a/net/minecraft/world/ticks/LevelTicks.java b/net/minecraft/world/ticks/LevelTicks.java
+index e8d3cc367c707c5757e12e05806f43d4b3052d0b..e0873bc375bd92850c88156238bc475bf781200d 100644
+--- a/net/minecraft/world/ticks/LevelTicks.java
++++ b/net/minecraft/world/ticks/LevelTicks.java
+@@ -35,11 +35,15 @@ public class LevelTicks<T> implements LevelTickAccess<T> {
+     private final Long2ObjectMap<LevelChunkTicks<T>> allContainers = new Long2ObjectOpenHashMap<>();
+     private final Long2LongMap nextTickForContainer = Util.make(new Long2LongOpenHashMap(), map -> map.defaultReturnValue(Long.MAX_VALUE));
+     private final Queue<LevelChunkTicks<T>> containersToTick = new PriorityQueue<>(CONTAINER_DRAIN_ORDER);
+-    private final Queue<ScheduledTick<T>> toRunThisTick = new ArrayDeque<>();
+-    private final List<ScheduledTick<T>> alreadyRunThisTick = new ArrayList<>();
+-    private final Set<ScheduledTick<?>> toRunThisTickSet = new ObjectOpenCustomHashSet<>(ScheduledTick.UNIQUE_TICK_HASH);
++    // Halcyon start - faster redstone: the ticks of this pass in one array, first the ones that already ran
++    @SuppressWarnings("unchecked")
++    private ScheduledTick<T>[] hlcyRun = new ScheduledTick[16];
++    private int hlcyRunCount, hlcyRan;
++    private @org.jetbrains.annotations.Nullable HlcyTickSet toRunThisTickSet; // the others, once somebody looked for one of many
++    private boolean hlcyAsked;
+     private final BiConsumer<LevelChunkTicks<T>, ScheduledTick<T>> chunkScheduleUpdater = (levelChunkTicks, scheduledTick) -> {
+-        if (scheduledTick.equals(levelChunkTicks.peek())) {
++        if (scheduledTick == levelChunkTicks.peek()) {
++            // Halcyon end - faster redstone
+             this.updateContainerScheduling(scheduledTick);
+         }
+     };
+@@ -128,7 +132,7 @@ public class LevelTicks<T> implements LevelTickAccess<T> {
+         profilerFiller.push("collect");
+         this.collectTicks(gameTime, maxAllowedTicks, profilerFiller);
+         profilerFiller.popPush("run");
+-        profilerFiller.incrementCounter("ticksToRun", this.toRunThisTick.size());
++        profilerFiller.incrementCounter("ticksToRun", this.hlcyRunCount); // Halcyon - faster redstone
+         this.runCollectedTicks(ticker);
+         profilerFiller.popPush("cleanup");
+         this.cleanupAfterTick();
+@@ -214,33 +218,51 @@ public class LevelTicks<T> implements LevelTickAccess<T> {
+         }
+     }
+ 
++    // Halcyon start - faster redstone
+     private void scheduleForThisTick(ScheduledTick<T> tick) {
+-        this.toRunThisTick.add(tick);
++        if (this.hlcyRunCount == this.hlcyRun.length) this.hlcyRun = java.util.Arrays.copyOf(this.hlcyRun, this.hlcyRunCount * 2);
++        this.hlcyRun[this.hlcyRunCount++] = tick;
+     }
+ 
+     private boolean canScheduleMoreTicks(int maxAllowedTicks) {
+-        return this.toRunThisTick.size() < maxAllowedTicks;
++        return this.hlcyRunCount < maxAllowedTicks;
+     }
+ 
+     private void runCollectedTicks(BiConsumer<BlockPos, T> ticker) {
+-        while (!this.toRunThisTick.isEmpty()) {
+-            ScheduledTick<T> scheduledTick = this.toRunThisTick.poll();
+-            if (!this.toRunThisTickSet.isEmpty()) {
+-                this.toRunThisTickSet.remove(scheduledTick);
+-            }
+-
+-            this.alreadyRunThisTick.add(scheduledTick);
++        while (this.hlcyRan < this.hlcyRunCount) {
++            ScheduledTick<T> scheduledTick = this.hlcyRun[this.hlcyRan++];
++            if (this.toRunThisTickSet != null) this.toRunThisTickSet.remove(scheduledTick.pos(), scheduledTick.type());
+             ticker.accept(scheduledTick.pos(), scheduledTick.type());
+         }
+     }
+ 
+     private void cleanupAfterTick() {
+-        this.toRunThisTick.clear();
++        java.util.Arrays.fill(this.hlcyRun, 0, this.hlcyRunCount, null);
++        this.hlcyRunCount = this.hlcyRan = 0;
+         this.containersToTick.clear();
+-        this.alreadyRunThisTick.clear();
+-        this.toRunThisTickSet.clear();
++        this.toRunThisTickSet = null;
++        this.hlcyAsked = false;
+     }
+ 
++    private void hlcyFillSet() {
++        this.toRunThisTickSet = new HlcyTickSet();
++        for (int i = this.hlcyRan; i < this.hlcyRunCount; i++) this.toRunThisTickSet.add(this.hlcyRun[i].pos(), this.hlcyRun[i].type());
++    }
++
++    private void hlcyRemoveFromRun(Predicate<ScheduledTick<T>> predicate) {
++        if (this.hlcyAsked && this.toRunThisTickSet == null) this.hlcyFillSet(); // willTickThisTick still knows the removed ones then
++        int kept = 0, keptRan = 0;
++        for (int i = 0; i < this.hlcyRunCount; i++) {
++            if (predicate.test(this.hlcyRun[i])) continue;
++            if (i < this.hlcyRan) keptRan++;
++            this.hlcyRun[kept++] = this.hlcyRun[i];
++        }
++        java.util.Arrays.fill(this.hlcyRun, kept, this.hlcyRunCount, null);
++        this.hlcyRunCount = kept;
++        this.hlcyRan = keptRan;
++    }
++    // Halcyon end - faster redstone
++
+     @Override
+     public boolean hasScheduledTick(BlockPos pos, T type) {
+         LevelTicks<T> area = this.route(pos); if (area != null) return area.hasScheduledTick(pos, type); // Halcyon - area tick rates
+@@ -251,15 +273,17 @@ public class LevelTicks<T> implements LevelTickAccess<T> {
+     @Override
+     public boolean willTickThisTick(BlockPos pos, T type) {
+         LevelTicks<T> area = this.route(pos); if (area != null) return area.willTickThisTick(pos, type); // Halcyon - area tick rates
+-        this.calculateTickSetIfNeeded();
+-        return this.toRunThisTickSet.contains(ScheduledTick.probe(type, pos));
+-    }
+-
+-    private void calculateTickSetIfNeeded() {
+-        if (this.toRunThisTickSet.isEmpty() && !this.toRunThisTick.isEmpty()) {
+-            this.toRunThisTickSet.addAll(this.toRunThisTick);
++        // Halcyon start - faster redstone: a set only pays off for many
++        this.hlcyAsked = true;
++        if (this.toRunThisTickSet == null && this.hlcyRunCount - this.hlcyRan > 64) this.hlcyFillSet();
++        if (this.toRunThisTickSet != null) return this.toRunThisTickSet.contains(pos, type);
++        for (int i = this.hlcyRan; i < this.hlcyRunCount; i++) {
++            ScheduledTick<T> tick = this.hlcyRun[i];
++            if (tick.type() == type && tick.pos().equals(pos)) return true;
+         }
++        return false;
+     }
++    // Halcyon end - faster redstone
+ 
+     private void forContainersInArea(BoundingBox area, LevelTicks.PosAndContainerConsumer<T> action) {
+         int sectionPosMinX = SectionPos.posToSectionCoord(area.minX());
+@@ -292,8 +316,7 @@ public class LevelTicks<T> implements LevelTickAccess<T> {
+                 }
+             }
+         });
+-        this.alreadyRunThisTick.removeIf(predicate);
+-        this.toRunThisTick.removeIf(predicate);
++        this.hlcyRemoveFromRun(predicate); // Halcyon - faster redstone
+     }
+ 
+     public void copyArea(BoundingBox area, Vec3i offset) {
+@@ -303,8 +326,7 @@ public class LevelTicks<T> implements LevelTickAccess<T> {
+     public void copyAreaFrom(LevelTicks<T> levelTicks, BoundingBox area, Vec3i offset) {
+         List<ScheduledTick<T>> list = new ArrayList<>();
+         Predicate<ScheduledTick<T>> predicate = scheduledTick -> area.isInside(scheduledTick.pos());
+-        levelTicks.alreadyRunThisTick.stream().filter(predicate).forEach(list::add);
+-        levelTicks.toRunThisTick.stream().filter(predicate).forEach(list::add);
++        java.util.Arrays.stream(levelTicks.hlcyRun, 0, levelTicks.hlcyRunCount).filter(predicate).forEach(list::add); // Halcyon - faster redstone
+         levelTicks.forContainersInArea(area, (pos, container) -> container.getAll().filter(predicate).forEach(list::add));
+         LongSummaryStatistics longSummaryStatistics = list.stream().mapToLong(ScheduledTick::subTickOrder).summaryStatistics();
+         long min = longSummaryStatistics.getMin();
