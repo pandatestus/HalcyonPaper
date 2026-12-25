@@ -596,6 +596,13 @@ public class CraftCoreHider implements CoreHider {
         return blue != null && red != null;
     }
 
+    /** Whether a block of the box lies in one of the regions. */
+    public boolean touches(int minX, int minY, int minZ, int maxX, int maxY, int maxZ) {
+        for (HlcyRegion region : new HlcyRegion[]{blue, red})
+            if (maxX >= region.minX() && minX <= region.maxX() && maxY >= region.minY() && minY <= region.maxY() && maxZ >= region.minZ() && minZ <= region.maxZ()) return true;
+        return false;
+    }
+
     public void notifyBlocksDestroyed(World world, BlockPos origin, Collection<BlockPos> destroyedPositions) {
         if (!hasRegions()) return;
 

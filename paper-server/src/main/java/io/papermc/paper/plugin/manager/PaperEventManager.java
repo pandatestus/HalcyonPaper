@@ -45,6 +45,13 @@ class PaperEventManager {
         HandlerList handlers = event.getHandlers();
         RegisteredListener[] listeners = handlers.getRegisteredListeners();
 
+        // Halcyon start - faster redstone: own method
+        this.hlcyCallListeners(event, listeners);
+    }
+
+    // For a synchronous event, from the server thread only
+    public void hlcyCallListeners(@NotNull Event event, RegisteredListener[] listeners) {
+        // Halcyon end - faster redstone
         for (RegisteredListener registration : listeners) {
             if (!registration.getPlugin().isEnabled()) {
                 continue;
