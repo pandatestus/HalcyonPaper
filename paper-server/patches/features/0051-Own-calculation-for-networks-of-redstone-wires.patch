@@ -1,0 +1,735 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: pandatestus <hendrikrinas14@gmail.com>
+Date: Fri, 25 Dec 2026 23:25:25 +0100
+Subject: [PATCH] Own calculation for networks of redstone wires
+
+HlcyRedstone takes over the networks of Alternate Current, step by step in the
+same order. Also follows the normal code when a plugin changes a block in the
+middle of a piston update.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+diff --git a/alternate/current/wire/WireHandler.java b/alternate/current/wire/WireHandler.java
+index a0f6a13d32a7cdf07313c8e83d463cf19bddf11c..00a563ae532388012ac97f985fc76ec1c48d7ff6 100644
+--- a/alternate/current/wire/WireHandler.java
++++ b/alternate/current/wire/WireHandler.java
+@@ -196,7 +196,7 @@ public class WireHandler {
+      * <p>
+      * In all other cases, the flow is completely ambiguous.
+      */
+-    static final int[] FLOW_IN_TO_FLOW_OUT = {
++    public static final int[] FLOW_IN_TO_FLOW_OUT = { // Halcyon - faster redstone: public
+         -1,               // 0b0000: -                     -> x
+         Directions.WEST,  // 0b0001: west                  -> west
+         Directions.NORTH, // 0b0010: north                 -> north
+@@ -225,7 +225,7 @@ public class WireHandler {
+     private static final UpdateOrder[] UPDATE_ORDERS = UpdateOrder.values(); // Halcyon - faster wire
+     // Halcyon start - faster wire
+     /** What UpdateOrder.forEachNeighbor does, for each update order and flow direction: first direction | second direction << 3, the second is 7 for direct neighbors. */
+-    private static final int[][][] NEIGHBORS = new int[UPDATE_ORDERS.length][4][];
++    public static final int[][][] NEIGHBORS = new int[UPDATE_ORDERS.length][4][];
+ 
+     static {
+         for (UpdateOrder order : UPDATE_ORDERS) {
+@@ -495,17 +495,16 @@ public class WireHandler {
+         return neighbor;
+     }
+ 
+-    // Halcyon start - faster redstone
+-    /** While it is, a wire may have another power here than in the world. */
+-    public boolean hlcyIsUpdating() {
+-        return updating;
+-    }
+-    // Halcyon end - faster redstone
+-
+     /**
+      * This method should be called whenever a wire receives a block update.
+      */
+     public boolean onWireUpdated(BlockPos pos, BlockState state, Orientation orientation) {
++        // Halcyon start - faster redstone
++        if (level.hlcyRedstone != null) {
++            level.hlcyRedstone.wireUpdated(pos, state);
++            return true;
++        }
++        // Halcyon end - faster redstone
+         Node node = getOrAddNode(pos.asLong(), pos, state); // Halcyon - faster wire
+ 
+         if (!node.isWire()) {
+@@ -526,6 +525,12 @@ public class WireHandler {
+      * This method should be called whenever a wire is placed.
+      */
+     public void onWireAdded(BlockPos pos, BlockState state) {
++        // Halcyon start - faster redstone
++        if (level.hlcyRedstone != null) {
++            level.hlcyRedstone.wireAdded(pos, state);
++            return;
++        }
++        // Halcyon end - faster redstone
+         Node node = getOrAddNode(pos.asLong(), pos, state); // Halcyon - faster wire
+ 
+         if (!node.isWire()) {
+@@ -545,6 +550,12 @@ public class WireHandler {
+      * This method should be called whenever a wire is removed.
+      */
+     public void onWireRemoved(BlockPos pos, BlockState state) {
++        // Halcyon start - faster redstone
++        if (level.hlcyRedstone != null) {
++            level.hlcyRedstone.wireRemoved(pos, state);
++            return;
++        }
++        // Halcyon end - faster redstone
+         Node node = removeNode(pos);
+         WireNode wire;
+ 
+@@ -1183,8 +1194,6 @@ public class WireHandler {
+     private void updateBlock(Node node, BlockPos neighborPos, Block neighborBlock) {
+         // redstone wire is the only block that uses the neighborChanged orientation
+         // so leaving it as null should not be an issue
+-        if (level.hlcyRedstone != null) level.hlcyRedstone.updateAtOnce(node.pos, neighborBlock); // Halcyon - faster redstone
+-        else // Halcyon - faster redstone
+         neighborUpdater.neighborChanged(node.pos, neighborBlock, null);
+     }
+ 
+diff --git a/net/minecraft/server/level/HlcyRedstone.java b/net/minecraft/server/level/HlcyRedstone.java
+index 1767ca29dc988182b714a7d41ae3fb8f069d8794..6634687aa38dee047079a5c8f01b367231d92925 100644
+--- a/net/minecraft/server/level/HlcyRedstone.java
++++ b/net/minecraft/server/level/HlcyRedstone.java
+@@ -16,6 +16,7 @@ import net.minecraft.world.level.block.BaseRailBlock;
+ import net.minecraft.world.level.block.Block;
+ import net.minecraft.world.level.block.Blocks;
+ import net.minecraft.world.level.block.ObserverBlock;
++import net.minecraft.world.level.block.RedStoneWireBlock;
+ import net.minecraft.world.level.block.entity.BlockEntity;
+ import net.minecraft.world.level.block.entity.BlockEntityType;
+ import net.minecraft.world.level.block.entity.TickingBlockEntity;
+@@ -41,10 +42,11 @@ import org.bukkit.event.block.BlockPhysicsEvent;
+ import org.bukkit.event.block.BlockPistonEvent;
+ import org.bukkit.event.block.BlockPistonExtendEvent;
+ import org.bukkit.event.block.BlockPistonRetractEvent;
++import org.bukkit.event.block.BlockRedstoneEvent;
+ import org.bukkit.plugin.RegisteredListener;
+ import org.slf4j.Logger;
+ 
+-// Halcyon - faster redstone: calculates observers, pistons, blocks in motion and resting wires of a tick area that runs so fast that its packets are batched
++// Halcyon - faster redstone: calculates observers, pistons, blocks in motion and wires of a tick area that runs so fast that its packets are batched
+ // (Level.hlcyBatching). It works on the block arrays of the chunk sections themselves (LevelChunkSection.hlcyStates), so there is no copy that could
+ // differ from the world. Whatever it does not know runs through the normal code on the same blocks. Each method takes the steps of the normal one
+ // that is named above it, in the same order: block changes, updates, scheduled ticks, block events, plugin events and random numbers stay the same.
+@@ -106,6 +108,7 @@ public final class HlcyRedstone {
+         final Page[] next = new Page[6];
+         private final BlockPos[] places = new BlockPos[4096];
+         Mover[] movers = NO_MOVERS; // by index, has a place for each once there was one
++        int[] nodes = NO_NODES; // for the networks of wires: number of the node of each block; negative: air, seen then
+ 
+         Page(int slot, int x, int y, int z, @Nullable LevelChunk chunk, int section) {
+             this.slot = slot;
+@@ -152,7 +155,7 @@ public final class HlcyRedstone {
+             Page page = this.pages[i];
+             if (page.chunk != null && page.sections[page.section] != page.in) page.useSection();
+         }
+-        this.wires = level.paperConfig().misc.redstoneImplementation == io.papermc.paper.configuration.WorldConfiguration.Misc.RedstoneImplementation.ALTERNATE_CURRENT ? level.getWireHandler() : null;
++        this.knowsWires = level.paperConfig().misc.redstoneImplementation == io.papermc.paper.configuration.WorldConfiguration.Misc.RedstoneImplementation.ALTERNATE_CURRENT;
+         return true;
+     }
+ 
+@@ -617,11 +620,6 @@ public final class HlcyRedstone {
+         this.updateNeighbor(this.cell(pos), block);
+     }
+ 
+-    // InstantNeighborUpdater.neighborChanged
+-    public void updateAtOnce(BlockPos pos, Block block) {
+-        this.reactToNeighbor(this.cell(pos), block, -1);
+-    }
+-
+     public void neighborChanged(BlockState state, BlockPos pos, Block block, boolean movedByPiston) {
+         this.add(GIVEN, this.cell(pos), state.hlcyId, block.defaultBlockState().hlcyId, movedByPiston ? 1 : 0, 0);
+     }
+@@ -673,6 +671,11 @@ public final class HlcyRedstone {
+         return ask && this.powers(page.slot << 12 | index, direction);
+     }
+ 
++    // A piston itself never powers anything. But a plugin may have put another block here while the piston was updated
++    private boolean wasReplaced(int piston) {
++        return this.state(piston).hlcyCore != BlockState.PISTON;
++    }
++
+     // PistonBaseBlock.getNeighborSignal
+     private boolean isPowered(int piston, int facing) {
+         int index = piston & 4095;
+@@ -681,6 +684,7 @@ public final class HlcyRedstone {
+             for (int direction = 0; direction < 6; direction++) {
+                 if (direction != facing && this.powersInside(page, index + STEP[direction], direction)) return true;
+             }
++            if (this.wasReplaced(piston) && this.powers(piston, DOWN)) return true;
+             for (int direction = UP; direction < 6; direction++) {
+                 if (this.powersInside(page, index + STEP[UP] + STEP[direction], direction)) return true;
+             }
+@@ -689,7 +693,7 @@ public final class HlcyRedstone {
+         for (int direction = 0; direction < 6; direction++) {
+             if (direction != facing && this.powers(this.neighbor(piston, direction), direction)) return true;
+         }
+-        // the piston itself never powers anything
++        if (this.wasReplaced(piston) && this.powers(piston, DOWN)) return true;
+         int above = this.neighbor(piston, UP);
+         for (int direction = UP; direction < 6; direction++) {
+             if (this.powers(this.neighbor(above, direction), direction)) return true;
+@@ -698,19 +702,18 @@ public final class HlcyRedstone {
+     }
+ 
+     // ---- wires ----
+-    // If nothing changes for one, that is known here. All else is up to the normal code
+ 
+     private static final int NO_SIDES = 0b10101010, SIDE = 1, NONE = 2; // BlockState.hlcySides without any connection; RedstoneSide.ordinal()
+-    private @Nullable alternate.current.wire.WireHandler wires; // null if this world calculates its wires in another way
++    private boolean knowsWires; // not if this world calculates its wires in another way than Alternate Current
+ 
+     // With the other ways, wires do not power anything at times
+     private boolean isKnownWire(BlockState state) {
+-        return state.hlcyCore == BlockState.WIRE && this.wires != null;
++        return state.hlcyCore == BlockState.WIRE && this.knowsWires;
+     }
+ 
+     // Whether WireHandler.onWireUpdated does nothing, as the wire has the power it should have
+     private boolean keepsPower(int wire, BlockState state) {
+-        if (this.wires == null || this.wires.hlcyIsUpdating()) return false;
++        if (!this.knowsWires || this.powering) return false;
+         int below = this.neighbor(wire, DOWN);
+         if (!this.holdsWire(below, this.state(below))) return false;
+         int power = 0;
+@@ -808,6 +811,500 @@ public final class HlcyRedstone {
+         return state.hlcySides != NO_SIDES || this.connectingSide(wire, direction, open) != NONE;
+     }
+ 
++    // ---- networks of wires ----
++    // The steps of alternate.current.wire.WireHandler in the same order. A node is the place of its numbers in an array that is used from the front again for
++    // each network, so nothing is allocated or cleared. As there, a node keeps what was in its place when it was looked at first. Only when a wire is
++    // updated while the network still works, all of them look again.
++
++    private static final int CELL = 0, FLAGS = 1, STATE = 2, SEEN = 3, BEFORE = 4, AFTER = 5, PRIORITY = 6, CAUSE = 7, NODE_SIZE = 8; // FLAGS: hlcyFlags, negative for a wire
++    private static final int CURRENT = 8, VIRTUAL = 9, EXTERNAL = 10, FLOW_IN = 11, FLOW = 12, MARKS = 13, LINKS = 14, LINK_FLOW = 15, LINKED = 16, WIRE_SIZE = 24; // only wires
++    private static final int ADDED = 1, REMOVED = 2, BREAKS = 4, DISCOVERED = 8, SEARCHED = 16, ROOT = 32; // MARKS
++    private static final int AIR_NODE = NODE_SIZE, FIRST_NODE = 2 * NODE_SIZE; // there is no node 0
++    private static final int[] NO_NODES = new int[4096];
++    private static final int[] SIDES = ordinals(alternate.current.wire.WireHandler.Directions.ALL); // its own numbers for directions: 0 to 3 clockwise
++    private static final int[] FLOWS = alternate.current.wire.WireHandler.FLOW_IN_TO_FLOW_OUT;
++    private static final alternate.current.wire.UpdateOrder[] ORDERS = alternate.current.wire.UpdateOrder.values();
++    private static final int[][][] AROUND = alternate.current.wire.WireHandler.NEIGHBORS, STEPS_AROUND = new int[ORDERS.length][4][]; // the same as steps in a section
++
++    static {
++        for (int order = 0; order < ORDERS.length; order++) {
++            for (int flow = 0; flow < 4; flow++) {
++                STEPS_AROUND[order][flow] = Arrays.stream(AROUND[order][flow]).map(path -> STEP[SIDES[path & 7]] + (path >> 3 == 7 ? 0 : STEP[SIDES[path >> 3]])).toArray();
++            }
++        }
++    }
++
++    private int[] nodes = new int[1 << 12]; // may be replaced by a longer one whenever a node is added
++    private int nodesEnd = FIRST_NODE;
++    private int base; // Page.nodes has base + node / NODE_SIZE. What earlier networks left there is not above it
++    private int seen = 1, firstSeen = 1; // goes up when all nodes have to look again and after each network; what it was when this one began
++    private final int[] firstQueued = new int[16], lastQueued = new int[16]; // by priority, others in between by AFTER
++    private int queued; // one bit for each priority
++    private int[] searched = new int[64];
++    private int searchedEnd;
++    private boolean powering; // WireHandler.updating
++    private alternate.current.wire.UpdateOrder order;
++
++    {
++        this.nodes[AIR_NODE + FLAGS] = AIR.hlcyFlags;
++    }
++
++    // WireHandler.onWireUpdated
++    public void wireUpdated(BlockPos pos, BlockState state) {
++        int cell = this.cell(pos), wire = this.node(this.pages[cell >>> 12], cell & 4095, state);
++        if (!this.isWire(wire)) return;
++        this.lookAgain(wire);
++        this.findRoot(wire, -1);
++        if ((this.nodes[wire + MARKS] & SEARCHED) != 0) { // findRootsAround
++            for (int direction : this.order.directNeighbors(this.nodes[wire + FLOW])) {
++                int side = this.neighbor(cell, SIDES[direction]), node = this.node(side);
++                if ((this.nodes[node + FLAGS] & (BlockState.CONDUCTOR | BlockState.SIGNAL_SOURCE)) == 0) continue;
++                for (int next : this.order.cardinalNeighbors(this.nodes[wire + FLOW])) {
++                    int other = this.node(this.neighbor(side, SIDES[next]));
++                    if (this.isWire(other)) this.findRoot(other, next);
++                }
++            }
++        }
++        this.updateNetwork();
++    }
++
++    // WireHandler.onWireAdded
++    public void wireAdded(BlockPos pos, BlockState state) {
++        int cell = this.cell(pos), wire = this.node(this.pages[cell >>> 12], cell & 4095, state);
++        if (!this.isWire(wire)) return;
++        this.nodes[wire + MARKS] |= ADDED;
++        this.lookAgain(wire);
++        this.findRoot(wire, -1);
++        this.updateNetwork();
++    }
++
++    // WireHandler.onWireRemoved
++    public void wireRemoved(BlockPos pos, BlockState state) {
++        int cell = this.cell(pos), index = cell & 4095;
++        Page page = this.pages[cell >>> 12];
++        int known = page.nodes[index] - this.base;
++        int wire = known > 0 && this.isWire(known * NODE_SIZE) && (this.nodes[known * NODE_SIZE + MARKS] & REMOVED) == 0 ? known * NODE_SIZE : this.addNode(page, index, state);
++        page.nodes[index] = 0;
++        this.nodes[wire + MARKS] |= REMOVED;
++        if (this.powering && (this.nodes[wire + MARKS] & BREAKS) != 0) return;
++        this.lookAgain(wire);
++        if (page.states[index].hlcyCore == BlockState.WIRE) { // one was placed here again: as there, the blocks around it see this one until that one is updated
++            this.nodes[wire + SEEN] = 0;
++            page.nodes[index] = this.base + wire / NODE_SIZE;
++        }
++        this.findRoot(wire, -1);
++        this.updateNetwork();
++    }
++
++    private boolean isWire(int node) {
++        return this.nodes[node + FLAGS] < 0;
++    }
++
++    private int node(int cell) {
++        return this.node(this.pages[cell >>> 12], cell & 4095, null);
++    }
++
++    // WireHandler.getOrAddNode and getNeighbor; given: the state for a new node, if it is known
++    private int node(Page page, int index, @Nullable BlockState given) {
++        int known = page.nodes[index];
++        if (known == -this.seen) return AIR_NODE;
++        if (known > this.base) {
++            int node = (known - this.base) * NODE_SIZE;
++            if (this.nodes[node + SEEN] == this.seen) return node;
++            boolean removed = this.nodes[node + SEEN] == 0;
++            if (removed ? given == null : this.looksAgain(node, page, index)) return node;
++            if (!removed) given = null;
++        }
++        return this.addNode(page, index, given == null || -known >= this.firstSeen ? page.states[index] : given);
++    }
++
++    // WireHandler.getNextNode
++    private int addNode(Page page, int index, BlockState state) {
++        if (page.nodes == NO_NODES) page.nodes = new int[4096];
++        if (state.isAir()) {
++            page.nodes[index] = -this.seen;
++            return AIR_NODE;
++        }
++        int node = this.nodesEnd;
++        if (node + WIRE_SIZE > this.nodes.length) this.nodes = Arrays.copyOf(this.nodes, this.nodes.length * 2);
++        page.nodes[index] = this.base + node / NODE_SIZE;
++        int[] nodes = this.nodes;
++        nodes[node + CELL] = page.slot << 12 | index;
++        nodes[node + SEEN] = this.seen;
++        nodes[node + BEFORE] = nodes[node + AFTER] = 0;
++        if (state.hlcyCore == BlockState.WIRE) {
++            this.nodesEnd = node + WIRE_SIZE;
++            nodes[node + FLAGS] = Integer.MIN_VALUE;
++            nodes[node + STATE] = state.hlcyId;
++            nodes[node + PRIORITY] = nodes[node + CURRENT] = nodes[node + VIRTUAL] = state.hlcyPower;
++            nodes[node + EXTERNAL] = nodes[node + FLOW_IN] = nodes[node + FLOW] = nodes[node + MARKS] = nodes[node + LINKS] = 0;
++            nodes[node + LINK_FLOW] = -1;
++        } else {
++            this.nodesEnd = node + NODE_SIZE;
++            nodes[node + PRIORITY] = 0;
++            this.look(node, page, index, state);
++        }
++        return node;
++    }
++
++    // Node.set
++    private void look(int node, Page page, int index, BlockState state) {
++        int flags = state.hlcyFlags;
++        if ((flags & BlockState.ASK_CONDUCTOR) != 0 && state.isRedstoneConductor(this.level, page.pos(index))) flags |= BlockState.CONDUCTOR;
++        this.nodes[node + FLAGS] = flags;
++        this.nodes[node + STATE] = state.hlcyId;
++    }
++
++    // WireHandler.revalidateNode; false if there is a wire now where none was or the other way round
++    private boolean looksAgain(int node, Page page, int index) {
++        BlockState state = page.states[index];
++        boolean wire = state.hlcyCore == BlockState.WIRE;
++        if (wire != this.isWire(node)) return false;
++        this.nodes[node + SEEN] = this.seen;
++        if (wire) this.nodes[node + MARKS] &= ~(DISCOVERED | SEARCHED | ROOT);
++        else this.look(node, page, index, state);
++        return true;
++    }
++
++    // WireHandler.invalidate and what follows it for this wire
++    private void lookAgain(int wire) {
++        if (this.powering) this.seen++;
++        this.order = ORDERS[this.level.paperConfig().misc.alternateCurrentUpdateOrder.ordinal()];
++        int cell = this.nodes[wire + CELL];
++        if (this.nodes[wire + SEEN] != this.seen || (this.nodes[wire + MARKS] & REMOVED) != 0) this.looksAgain(wire, this.pages[cell >>> 12], cell & 4095);
++    }
++
++    private void findRoot(int wire, int direction) {
++        if ((this.nodes[wire + MARKS] & DISCOVERED) != 0) return;
++        this.discover(wire);
++        this.findExternalPower(wire);
++        this.findPower(wire, false);
++        if (!this.needsPower(wire)) return;
++        int flow = this.nodes[wire + LINK_FLOW];
++        this.search(wire, ROOT, flow >= 0 ? flow : Math.max(direction, 0));
++    }
++
++    private void discover(int wire) {
++        int[] nodes = this.nodes;
++        int marks = nodes[wire + MARKS];
++        if ((marks & DISCOVERED) != 0) return;
++        marks = marks & ~SEARCHED | DISCOVERED;
++        if ((marks & (REMOVED | BREAKS)) == 0) {
++            int below = this.neighbor(nodes[wire + CELL], DOWN);
++            if (!this.holdsWire(below, this.state(below))) marks |= BREAKS;
++        }
++        nodes[wire + MARKS] = marks;
++        nodes[wire + VIRTUAL] = nodes[wire + CURRENT];
++        nodes[wire + EXTERNAL] = -1;
++        this.link(wire);
++    }
++
++    // WireConnectionManager.set: up to two linked wires for each direction. LINKS: one bit for each that takes power from this one, << 8 for each that gives it power
++    private void link(int wire) {
++        int cell = this.nodes[wire + CELL], links = 0, flow = 0;
++        int below = this.node(this.neighbor(cell, DOWN)), above = this.node(this.neighbor(cell, UP));
++        boolean gives = (this.nodes[below + FLAGS] & BlockState.CONDUCTOR) != 0, closed = (this.nodes[above + FLAGS] & BlockState.CONDUCTOR) != 0;
++        for (int direction = 0; direction < 4; direction++) {
++            int side = this.neighbor(cell, SIDES[direction]), node = this.node(side), flags = this.nodes[node + FLAGS], at = direction << 1;
++            if (flags < 0) {
++                this.nodes[wire + LINKED + at] = node;
++                links |= 0x101 << at;
++                flow |= 1 << direction;
++                continue;
++            }
++            boolean conducts = (flags & BlockState.CONDUCTOR) != 0;
++            if (!conducts) {
++                int lower = this.node(this.neighbor(side, DOWN));
++                if (this.isWire(lower)) {
++                    this.nodes[wire + LINKED + at] = lower;
++                    links |= (gives ? 0x101 : 0x100) << at++;
++                    flow |= 1 << direction;
++                }
++            }
++            if (!closed) {
++                int upper = this.node(this.neighbor(side, UP));
++                if (this.isWire(upper)) {
++                    this.nodes[wire + LINKED + at] = upper;
++                    links |= (conducts ? 0x101 : 1) << at;
++                    flow |= 1 << direction;
++                }
++            }
++        }
++        this.nodes[wire + LINKS] = links;
++        this.nodes[wire + LINK_FLOW] = FLOWS[flow];
++    }
++
++    private void findPower(int wire, boolean ignoreSearched) {
++        int[] nodes = this.nodes;
++        int external = nodes[wire + EXTERNAL];
++        nodes[wire + VIRTUAL] = external;
++        nodes[wire + FLOW_IN] = 0;
++        if ((nodes[wire + MARKS] & (REMOVED | BREAKS)) != 0 || external >= 14) return;
++        for (int links = nodes[wire + LINKS] >> 8; links != 0; links &= links - 1) { // findWirePower
++            int i = Integer.numberOfTrailingZeros(links), other = nodes[wire + LINKED + i];
++            if (!ignoreSearched || (nodes[other + MARKS] & SEARCHED) == 0) this.offerPower(wire, Math.max(0, nodes[other + VIRTUAL] - 1), i >> 1 ^ 2);
++        }
++    }
++
++    // WireNode.offerPower
++    private boolean offerPower(int wire, int power, int direction) {
++        int[] nodes = this.nodes;
++        if ((nodes[wire + MARKS] & (REMOVED | BREAKS)) != 0) return false;
++        if (power == nodes[wire + VIRTUAL]) nodes[wire + FLOW_IN] |= 1 << direction;
++        if (power <= nodes[wire + VIRTUAL]) return false;
++        nodes[wire + VIRTUAL] = power;
++        nodes[wire + FLOW_IN] = 1 << direction;
++        return true;
++    }
++
++    private void findExternalPower(int wire) {
++        if ((this.nodes[wire + MARKS] & (REMOVED | BREAKS)) != 0 || this.nodes[wire + EXTERNAL] >= 0) return;
++        int power = this.externalPower(this.nodes[wire + CELL]);
++        this.nodes[wire + EXTERNAL] = power;
++        if (power > this.nodes[wire + VIRTUAL]) this.nodes[wire + VIRTUAL] = power;
++    }
++
++    // WireHandler.getExternalPower
++    private int externalPower(int wire) {
++        int power = 0;
++        for (int direction : SIDES) {
++            int cell = this.neighbor(wire, direction), node = this.node(cell), flags = this.nodes[node + FLAGS];
++            if (flags < 0) continue;
++            if ((flags & BlockState.CONDUCTOR) != 0) { // getDirectSignalTo
++                for (int direct : SIDES) {
++                    int next = this.neighbor(cell, direct), nextNode = this.node(next), nextFlags = this.nodes[nextNode + FLAGS];
++                    if ((nextFlags & BlockState.SIGNAL_SOURCE) == 0) continue;
++                    power = Math.max(power, (nextFlags & BlockState.ASK_SIGNAL) == 0 ? (nextFlags >> BlockState.DIRECT_SIGNALS + direct & 1) * 15
++                        : STATES[this.nodes[nextNode + STATE]].getDirectSignal(this.level, this.pos(next), DIRECTIONS[direct]));
++                    if (power >= 15) return 15;
++                }
++            }
++            if ((flags & BlockState.SIGNAL_SOURCE) != 0) {
++                power = Math.max(power, (flags & BlockState.ASK_SIGNAL) == 0 ? (flags >> BlockState.WEAK_SIGNALS + direction & 1) * 15
++                    : STATES[this.nodes[node + STATE]].getSignal(this.level, this.pos(cell), DIRECTIONS[direction]));
++            }
++            if (power >= 15) return 15;
++        }
++        return power;
++    }
++
++    // WireHandler.needsUpdate
++    private boolean needsPower(int wire) {
++        return (this.nodes[wire + MARKS] & (REMOVED | BREAKS)) != 0 || this.nodes[wire + VIRTUAL] != this.nodes[wire + CURRENT];
++    }
++
++    private void search(int wire, int root, int flow) {
++        if (this.searchedEnd == this.searched.length) this.searched = Arrays.copyOf(this.searched, this.searchedEnd * 2);
++        this.searched[this.searchedEnd++] = wire;
++        this.nodes[wire + MARKS] = this.nodes[wire + MARKS] & ~ROOT | SEARCHED | root;
++        this.nodes[wire + FLOW] = flow;
++    }
++
++    // WireHandler.tryUpdate and update
++    private void updateNetwork() {
++        if (this.searchedEnd > 0) {
++            this.searchNetwork();
++            this.depowerNetwork();
++            if (!this.powering) {
++                this.powering = true;
++                try {
++                    this.powerNetwork();
++                } finally {
++                    this.powering = false;
++                    this.searchedEnd = 0;
++                    if (this.queued != 0) { // something went wrong
++                        this.queued = 0;
++                        Arrays.fill(this.firstQueued, 0);
++                        Arrays.fill(this.lastQueued, 0);
++                    }
++                }
++            }
++        }
++        if (this.powering) return;
++        this.base += this.nodesEnd / NODE_SIZE;
++        this.nodesEnd = FIRST_NODE;
++        this.seen++;
++        if (this.base > 1 << 30 || this.seen > 1 << 30) {
++            for (int i = 0; i < this.pageCount; i++) this.pages[i].nodes = NO_NODES;
++            this.base = 0;
++            this.seen = 1;
++        }
++        this.firstSeen = this.seen;
++    }
++
++    private void searchNetwork() {
++        for (int at = 0; at < this.searchedEnd; at++) {
++            int wire = this.searched[at], links = this.nodes[wire + LINKS];
++            for (int direction : this.order.cardinalNeighbors(this.nodes[wire + FLOW])) {
++                for (int i = direction << 1; i < (direction << 1) + 2; i++) {
++                    if ((links >> i & 1) == 0) continue;
++                    int other = this.nodes[wire + LINKED + i];
++                    if ((this.nodes[other + MARKS] & SEARCHED) != 0) continue;
++                    this.discover(other);
++                    this.findPower(other, false);
++                    if (this.nodes[other + VIRTUAL] < this.nodes[other + CURRENT]) this.findExternalPower(other);
++                    if (this.needsPower(other)) this.search(other, 0, direction);
++                }
++            }
++        }
++    }
++
++    private void depowerNetwork() {
++        for (int at = 0; at < this.searchedEnd; at++) {
++            int wire = this.searched[at];
++            this.findPower(wire, true);
++            if ((this.nodes[wire + MARKS] & (ROOT | REMOVED | BREAKS)) != 0 || this.nodes[wire + VIRTUAL] > 0) this.queueWire(wire);
++            else this.nodes[wire + VIRTUAL]--;
++        }
++        this.searchedEnd = 0;
++    }
++
++    private void powerNetwork() {
++        while (this.queued != 0) {
++            int node = this.firstQueued[31 - Integer.numberOfLeadingZeros(this.queued)];
++            this.unqueue(node);
++            if (this.isWire(node)) {
++                if (!this.needsPower(node)) continue;
++                this.findFlow(node);
++                this.transmitPower(node);
++                if (!this.setPower(node)) continue;
++                this.queueAround(node);
++                this.updateShapesAround(node);
++            } else {
++                this.reactToNeighbor(this.nodes[node + CELL], STATES[this.nodes[this.nodes[node + CAUSE] + STATE]].getBlock(), -1);
++            }
++        }
++    }
++
++    // WireHandler.findPowerFlow
++    private void findFlow(int wire) {
++        int flow = FLOWS[this.nodes[wire + FLOW_IN]];
++        if (flow < 0) flow = this.nodes[wire + LINK_FLOW];
++        if (flow >= 0) this.nodes[wire + FLOW] = flow;
++    }
++
++    private void transmitPower(int wire) {
++        int[] nodes = this.nodes;
++        int links = nodes[wire + LINKS];
++        for (int direction : this.order.cardinalNeighbors(nodes[wire + FLOW])) {
++            for (int i = direction << 1; i < (direction << 1) + 2; i++) {
++                if ((links >> i & 1) == 0) continue;
++                int other = nodes[wire + LINKED + i];
++                if (this.offerPower(other, Math.max(0, nodes[wire + VIRTUAL] - 1), direction)) this.queueWire(other);
++            }
++        }
++    }
++
++    private void queueWire(int wire) {
++        if (this.needsPower(wire)) {
++            this.queue(wire, Math.clamp(this.nodes[wire + VIRTUAL], 0, 15));
++        } else {
++            this.findFlow(wire);
++            this.transmitPower(wire);
++        }
++    }
++
++    // PriorityQueue.offer: the highest priority first, the same ones in the order in which they came
++    private void queue(int node, int priority) {
++        int[] nodes = this.nodes;
++        int before = nodes[node + PRIORITY];
++        if (nodes[node + BEFORE] != 0 || this.firstQueued[before] == node) {
++            if (before == priority) return;
++            this.unqueue(node);
++        }
++        nodes[node + PRIORITY] = priority;
++        int last = this.lastQueued[priority];
++        this.lastQueued[priority] = node;
++        if (last == 0) {
++            this.firstQueued[priority] = node;
++            this.queued |= 1 << priority;
++        } else {
++            nodes[last + AFTER] = node;
++            nodes[node + BEFORE] = last;
++        }
++    }
++
++    private void unqueue(int node) {
++        int[] nodes = this.nodes;
++        int priority = nodes[node + PRIORITY], before = nodes[node + BEFORE], after = nodes[node + AFTER];
++        if (before == 0) this.firstQueued[priority] = after;
++        else nodes[before + AFTER] = after;
++        if (after == 0) this.lastQueued[priority] = before;
++        else nodes[after + BEFORE] = before;
++        if (before == 0 && after == 0) this.queued &= ~(1 << priority);
++        nodes[node + BEFORE] = nodes[node + AFTER] = 0;
++    }
++
++    // WireNode.setPower and LevelHelper.setWireState
++    private boolean setPower(int wire) {
++        if ((this.nodes[wire + MARKS] & REMOVED) != 0) return true;
++        int cell = this.nodes[wire + CELL], index = cell & 4095;
++        Page page = this.pages[cell >>> 12];
++        if (page.chunk != null && page.sections[page.section] != page.in) page.useSection();
++        BlockState state = page.states[index];
++        this.nodes[wire + STATE] = state.hlcyId;
++        if (state.hlcyCore != BlockState.WIRE) return false;
++        ServerLevel level = this.level;
++        BlockPos pos = page.pos(index);
++        if ((this.nodes[wire + MARKS] & BREAKS) != 0) {
++            Block.dropResources(state, level, pos);
++            this.set(cell, AIR, 2, 512);
++            return true;
++        }
++        int power = Math.clamp(this.nodes[wire + VIRTUAL], 0, 15);
++        if (this.listeners(BlockRedstoneEvent.getHandlerList(), cell).length > 0) {
++            BlockRedstoneEvent event = new BlockRedstoneEvent(CraftBlock.at(level, pos), this.nodes[wire + CURRENT], power);
++            level.getCraftServer().getPluginManager().callEvent(event);
++            power = event.getNewCurrent();
++        }
++        this.nodes[wire + CURRENT] = power;
++        state = state.setValue(RedStoneWireBlock.POWER, power);
++        this.nodes[wire + STATE] = state.hlcyId;
++        BlockState old = page.in.setBlockState(index & 15, index >> 8, index >> 4 & 15, state);
++        if (old == state) return false;
++        level.getChunkSource().blockChanged(pos);
++        page.chunk.markUnsaved();
++        if ((this.nodes[wire + MARKS] & ADDED) != 0) {
++            old.updateIndirectNeighbourShapes(level, pos, 2);
++            state.updateNeighbourShapes(level, pos, 2);
++            state.updateIndirectNeighbourShapes(level, pos, 2);
++        }
++        return true;
++    }
++
++    // WireHandler.updateNeighborShapes
++    private void updateShapesAround(int wire) {
++        int cell = this.nodes[wire + CELL];
++        BlockState state = STATES[this.nodes[wire + STATE]];
++        for (int direction : SHAPE_ORDER) {
++            int other = this.neighbor(cell, direction), node = this.node(other), flags = this.nodes[node + FLAGS];
++            if (flags >= 0 && (flags & BlockState.IS_AIR) == 0) this.reactToShape(other, this.state(other), direction ^ 1, cell, state, 2, 511);
++        }
++    }
++
++    // WireHandler.queueNeighbors
++    private void queueAround(int wire) {
++        int cell = this.nodes[wire + CELL], index = cell & 4095, flow = this.nodes[wire + FLOW], order = this.order.ordinal();
++        if (isInside(index, 2, 2)) {
++            Page page = this.pages[cell >>> 12];
++            for (int step : STEPS_AROUND[order][flow]) this.queueNeighbor(this.node(page, index + step, null), wire);
++        } else {
++            for (int path : AROUND[order][flow]) {
++                int other = this.neighbor(cell, SIDES[path & 7]);
++                if (path >> 3 != 7) other = this.neighbor(other, SIDES[path >> 3]);
++                this.queueNeighbor(this.node(other), wire);
++            }
++        }
++    }
++
++    private void queueNeighbor(int node, int wire) {
++        int[] nodes = this.nodes;
++        int flags = nodes[node + FLAGS];
++        if (flags < 0 || (flags & BlockState.IS_AIR) != 0) return;
++        nodes[node + CAUSE] = wire;
++        this.queue(node, nodes[wire + PRIORITY]);
++    }
++
+     // ---- observers ----
+ 
+     // ServerLevel.tickBlock; false if it is no block for the engine
+diff --git a/net/minecraft/world/level/block/state/BlockBehaviour.java b/net/minecraft/world/level/block/state/BlockBehaviour.java
+index a0331050de7f8138f3c3238b138b194a93cf5c14..0ebc0d2c62ba95a68055b575e55997e2ed2d3437 100644
+--- a/net/minecraft/world/level/block/state/BlockBehaviour.java
++++ b/net/minecraft/world/level/block/state/BlockBehaviour.java
+@@ -607,6 +607,7 @@ public abstract class BlockBehaviour implements FeatureElement {
+         public static final int SHAPES = 21; // shift, one bit for each direction: the block may react to an updateShape from there
+         public static final int CONDUCTOR = 4, ASK_CONDUCTOR = 8, SIGNAL_SOURCE = 16; // ASK: more than the block state decides about it
+         public static final int HAS_BLOCK_ENTITY = 32, CONTAINER_HOLDER = 64; // where a hopper may find a container
++        public static final int IS_AIR = 128;
+         // for each direction: the signal is 15 there, else 0; ASK_SIGNAL: more than the block state decides about it or it has other values
+         public static final int WEAK_SIGNALS = 8, DIRECT_SIGNALS = 14, ASK_SIGNAL = 1 << 20; // the first two are shifts
+         public int hlcyFlags;
+@@ -665,7 +666,8 @@ public abstract class BlockBehaviour implements FeatureElement {
+ 
+         private int calculateHlcyFlags() {
+             int flags = IGNORES.get(this.getBlock().getClass()) | this.calculateShapeDirections() << SHAPES | (this.getBlock().isSignalSource(this.asState()) ? SIGNAL_SOURCE : 0)
+-                | (this.hasAnalogOutputSignal() ? ANALOG : 0) | (this.hasBlockEntity() ? HAS_BLOCK_ENTITY : 0) | (this.getBlock() instanceof net.minecraft.world.WorldlyContainerHolder ? CONTAINER_HOLDER : 0);
++                | (this.hasAnalogOutputSignal() ? ANALOG : 0) | (this.hasBlockEntity() ? HAS_BLOCK_ENTITY : 0) | (this.getBlock() instanceof net.minecraft.world.WorldlyContainerHolder ? CONTAINER_HOLDER : 0)
++                | (this.isAir() ? IS_AIR : 0);
+             if (this.cache == null && !(this.getBlock() instanceof net.minecraft.world.level.block.piston.MovingPistonBlock)) { // that one never conducts
+                 flags |= ASK_CONDUCTOR;
+             } else if (this.isRedstoneConductor(EmptyBlockGetter.INSTANCE, BlockPos.ZERO)) {
+diff --git a/net/minecraft/world/level/chunk/LevelChunk.java b/net/minecraft/world/level/chunk/LevelChunk.java
+index 783f2f38b8dfbbaa4bce6438f90cc6edc906ee60..f0cb60aac6997d5e3af509779514f2de5fa11c74 100644
+--- a/net/minecraft/world/level/chunk/LevelChunk.java
++++ b/net/minecraft/world/level/chunk/LevelChunk.java
+@@ -620,7 +620,8 @@ public class LevelChunk extends ChunkAccess implements ca.spottedleaf.moonrise.p
+ 
+     // Halcyon start - faster redstone: a block in motion that so far only a HlcyRedstone knows
+     public boolean hlcyCanHide(BlockPos pos) {
+-        return this.loaded && this.pendingBlockEntities.isEmpty() && !this.blockEntities.containsKey(pos);
++        // a ticker stays without its block entity if a plugin changed the block right before that was set; the next one here gets its place in the list
++        return this.loaded && this.pendingBlockEntities.isEmpty() && !this.tickersInLevel.containsKey(pos);
+     }
+ 
+     // As if it had been added with addAndRegisterBlockEntity. Returns its ticker, which has to get into the list
