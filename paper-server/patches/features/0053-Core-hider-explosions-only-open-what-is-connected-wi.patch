@@ -1,0 +1,38 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: pandatestus <hendrikrinas14@gmail.com>
+Date: Sat, 26 Dec 2026 04:28:48 +0100
+Subject: [PATCH] Core hider: explosions only open what is connected with
+ something shown
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+diff --git a/net/minecraft/world/level/ServerExplosion.java b/net/minecraft/world/level/ServerExplosion.java
+index 3f300c8cb60e18bff9d64366662d24ae1b33ca33..70f8abceb2d8cb3b627a9b99ffb6e08445f07be6 100644
+--- a/net/minecraft/world/level/ServerExplosion.java
++++ b/net/minecraft/world/level/ServerExplosion.java
+@@ -235,7 +235,6 @@ public class ServerExplosion implements Explosion {
+         final boolean regions = this.level.getCraftServer().getCoreHider().hasRegions();
+         if (resistance(inside) > this.radius * 1.31F) { // water: no ray gets out of the first block, only the random numbers are used up
+             for (int ray = 0; ray < org.bukkit.craftbukkit.HlcyRays.RAYS; ray++) random.nextFloat();
+-            if (regions) this.visitedPositions = new ObjectArrayList<>(1); // the core hider adds the center itself
+             this.flat = this.stuck = true;
+             return ret;
+         }
+@@ -610,7 +609,7 @@ public class ServerExplosion implements Explosion {
+     }
+ 
+     @Nullable
+-    private java.util.Collection<BlockPos> visitedPositions; // Halcyon - null while the core hider has no regions
++    private java.util.Collection<BlockPos> visitedPositions; // Halcyon - null while the core hider has no regions, or for a TNT in water
+ 
+     private List<BlockPos> calculateExplodedPositions() {
+         // Halcyon start - faster TNT
+@@ -926,7 +925,7 @@ public class ServerExplosion implements Explosion {
+         }
+ 
+         if (this.visitedPositions != null) {
+-            this.level.getCraftServer().getCoreHider().notifyBlocksDestroyed(this.level.getWorld(), BlockPos.containing(this.center), this.visitedPositions);
++            this.level.getCraftServer().getCoreHider().notifyExplosion(this.level.getWorld(), this.visitedPositions);
+         }
+ 
+         if (this.fire) {

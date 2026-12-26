@@ -277,10 +277,11 @@ public class CraftCoreHider implements CoreHider {
     public boolean shouldHideEntity(Entity entity, ServerPlayer player) {
         return entity != player
             && entity.level().dimension() == Level.OVERWORLD
-            && shouldHideCore(entity.blockPosition(), player.getUUID());
+            && shouldHideCore(entity.blockPosition(), player.getUUID())
+            && (!(entity instanceof ServerPlayer) || shouldHideCore(BlockPos.containing(entity.getEyePosition()), player.getUUID())); // players only with feet and head
     }
 
-    private void calculateBlue(org.bukkit.World world) {
+    void calculateBlue(org.bukkit.World world) {
         unhiddenBlue.clear();
         unhiddenBlueChambers.clear();
         if (blue != null) {
@@ -348,7 +349,7 @@ public class CraftCoreHider implements CoreHider {
 
             //AIR
             calculateChambers(world, blue, blueChamberByPos, blueChambers);
-            addUnhiddenChambers(blueChambers, blueChamberByPos, unhiddenBlue, unhiddenBlueChambers);
+            addUnhiddenChambers(world, blueChambers, blueChamberByPos, unhiddenBlue, unhiddenBlueChambers);
 
             outer:
             for (int x = blue.minX(); x <= blue.maxX(); x++) {
@@ -432,7 +433,7 @@ public class CraftCoreHider implements CoreHider {
 
             //AIR
             calculateChambers(world, red, redChamberByPos, redChambers);
-            addUnhiddenChambers(redChambers, redChamberByPos, unhiddenRed, unhiddenRedChambers);
+            addUnhiddenChambers(world, redChambers, redChamberByPos, unhiddenRed, unhiddenRedChambers);
 
             outer:
             for (int x = red.minX(); x <= red.maxX(); x++) {
@@ -560,6 +561,7 @@ public class CraftCoreHider implements CoreHider {
     }
 
     private static void addUnhiddenChambers(
+        World world,
         List<LongArrayList> chambers,
         Long2IntOpenHashMap chamberByPos,
         ObjectOpenHashSet<BlockPos> unhidden,
@@ -570,7 +572,8 @@ public class CraftCoreHider implements CoreHider {
 
         for (BlockPos pos : unhidden) {
             int chamberId = chamberByPos.get(pos.asLong());
-            if (chamberId >= 0) {
+            // walls do not count: whoever sees the hull from outside does not see the room behind it
+            if (chamberId >= 0 && world.getBlockAt(pos.getX(), pos.getY(), pos.getZ()).getType().isAir()) {
                 unhiddenCountPerChamber.put(chamberId, unhiddenCountPerChamber.get(chamberId) + 1);
             }
         }
@@ -601,6 +604,28 @@ public class CraftCoreHider implements CoreHider {
         for (HlcyRegion region : new HlcyRegion[]{blue, red})
             if (maxX >= region.minX() && minX <= region.maxX() && maxY >= region.minY() && minY <= region.maxY() && maxZ >= region.minZ() && minZ <= region.maxZ()) return true;
         return false;
+    }
+
+    /** Shows the blocks the rays of an explosion went through, as far as they are connected with something that is shown already. Rays also get through closed hulls:
+     *  between two blocks that only touch at an edge, and through blocks that stay because the event was cancelled. */
+    public void notifyExplosion(World world, Collection<BlockPos> visited) {
+        ServerLevel level = ((CraftWorld) world).getHandle();
+        LongOpenHashSet hidden = new LongOpenHashSet();
+        List<BlockPos> shown = new ArrayList<>();
+        for (BlockPos pos : visited) {
+            BlockState state = level.getBlockState(pos);
+            if (isBlockedNMS.test(state) || !state.getFluidState().isEmpty()) continue; // water survives explosions
+            if (shouldHideCore(pos, null)) hidden.add(pos.asLong());
+            else shown.add(pos);
+        }
+        for (int i = 0; i < shown.size() && !hidden.isEmpty(); i++) {
+            BlockPos pos = shown.get(i);
+            for (int side = 0; side < 6; side++) {
+                long neighbour = BlockPos.asLong(pos.getX() + DX[side], pos.getY() + DY[side], pos.getZ() + DZ[side]);
+                if (hidden.remove(neighbour)) shown.add(BlockPos.of(neighbour));
+            }
+        }
+        if (!shown.isEmpty()) notifyBlocksDestroyed(world, shown.getFirst(), shown);
     }
 
     public void notifyBlocksDestroyed(World world, BlockPos origin, Collection<BlockPos> destroyedPositions) {
