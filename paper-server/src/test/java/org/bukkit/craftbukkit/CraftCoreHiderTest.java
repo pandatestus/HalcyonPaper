@@ -129,6 +129,20 @@ public class CraftCoreHiderTest {
     }
 
     @Test
+    public void explosionNextToAStairInTheHullShowsNothing() {
+        this.buildRoom(1);
+        BlockPos stair = new BlockPos(0, 10, 10);
+        this.blocks.put(stair, Blocks.STONE_STAIRS.defaultBlockState().setValue(StairBlock.FACING, Direction.EAST));
+        this.hider.calculateBlue(this.world);
+        assertTrue(this.hidden(ROOM));
+        this.explode(-1.5, 10.06, 10.5);
+        this.hider.notifyExplosion(this.world, new ArrayList<>(List.of(stair, stair.east()))); // rays that got into the stair
+        assertFalse(this.hidden(stair));
+        assertTrue(this.hidden(stair.east()));
+        assertTrue(this.hidden(ROOM));
+    }
+
+    @Test
     public void explosionInTheHullShowsTheRoom() {
         this.buildRoom(2);
         assertTrue(this.hidden(ROOM));

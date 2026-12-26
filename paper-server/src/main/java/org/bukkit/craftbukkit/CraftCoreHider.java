@@ -434,6 +434,7 @@ public class CraftCoreHider implements CoreHider {
         }
         for (int i = 0; i < shown.size() && !hidden.isEmpty(); i++) {
             BlockPos pos = shown.get(i);
+            if (!opaqueShape(level.getBlockState(pos)).isEmpty()) continue; // a stair in the hull is shown, but not what is behind it
             for (int side = 0; side < 6; side++) {
                 long neighbour = BlockPos.asLong(pos.getX() + DX[side], pos.getY() + DY[side], pos.getZ() + DZ[side]);
                 if (hidden.remove(neighbour)) shown.add(BlockPos.of(neighbour));
@@ -456,12 +457,14 @@ public class CraftCoreHider implements CoreHider {
 
             if (!isInsideBlue && !isInsideRed) continue;
 
-            if (isBlockedNMS.test(level.getBlockState(pos))) continue;
+            BlockState state = level.getBlockState(pos);
+            if (isBlockedNMS.test(state)) continue;
+            boolean open = opaqueShape(state).isEmpty(); // walls of a room do not open it
 
             boolean addedBlue = isInsideBlue && unhiddenBlue.add(pos);
             boolean addedRed = isInsideRed && unhiddenRed.add(pos);
 
-            int chamberIdBlue = blueChamberByPos.get(pos.asLong());
+            int chamberIdBlue = open ? blueChamberByPos.get(pos.asLong()) : -1;
             if (chamberIdBlue >= 0 && unhiddenBlueChambers.add(chamberIdBlue)) {
                 LongArrayList chamber = blueChambers.get(chamberIdBlue);
 
@@ -474,7 +477,7 @@ public class CraftCoreHider implements CoreHider {
                 }
             }
 
-            int chamberIdRed = redChamberByPos.get(pos.asLong());
+            int chamberIdRed = open ? redChamberByPos.get(pos.asLong()) : -1;
             if (chamberIdRed >= 0 && unhiddenRedChambers.add(chamberIdRed)) {
                 LongArrayList chamber = redChambers.get(chamberIdRed);
 
