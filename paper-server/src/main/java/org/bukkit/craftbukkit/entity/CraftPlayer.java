@@ -3229,6 +3229,7 @@ public class CraftPlayer extends CraftHumanEntity implements Player, PluginMessa
             LevelChunk chunk = handle.level().getChunkSource().getChunkNow(ChunkPos.getX(key), ChunkPos.getZ(key));
             if (chunk != null) PlayerChunkSender.sendChunk(handle.connection, handle.level(), chunk);
         }
+        handle.moonrise$getChunkLoader().getFarView().resendCores();
     }
 
     @Override

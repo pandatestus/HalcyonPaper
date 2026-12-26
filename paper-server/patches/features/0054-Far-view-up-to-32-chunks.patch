@@ -1,0 +1,207 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: pandatestus <hendrikrinas14@gmail.com>
+Date: Sat, 26 Dec 2026 23:25:43 +0100
+Subject: [PATCH] Far view up to 32 chunks
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java b/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
+index bdc1200ef5317fdaf58973bf580b0a672aee800f..c79dc349fa3edd5369865514266d20686987df12 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
+@@ -314,6 +314,7 @@ public final class RegionizedPlayerChunkLoader {
+             }
+             loader.update(); // can't invoke plugin logic
+             loader.updateQueues(currTime);
++            if (!loader.removed) loader.farView.tick(currTime); // Halcyon - far view
+         }
+     }
+ 
+@@ -396,9 +397,19 @@ public final class RegionizedPlayerChunkLoader {
+ 
+         private volatile boolean removed;
+ 
++        // Halcyon start - far view
++        private final org.bukkit.craftbukkit.HlcyFarView farView;
++        private int lastFarDistance = Integer.MIN_VALUE;
++
++        public org.bukkit.craftbukkit.HlcyFarView getFarView() {
++            return this.farView;
++        }
++        // Halcyon end - far view
++
+         public PlayerChunkLoaderData(final ServerLevel world, final ServerPlayer player) {
+             this.world = world;
+             this.player = player;
++            this.farView = new org.bukkit.craftbukkit.HlcyFarView(player, world); // Halcyon - far view
+         }
+ 
+         private void flushDelayedTicketOps() {
+@@ -422,6 +433,7 @@ public final class RegionizedPlayerChunkLoader {
+ 
+                 PlatformHooks.get().onChunkWatch(this.world, chunk, this.player);
+                 PlayerChunkSender.sendChunk(this.player.connection, this.world, chunk);
++                this.farView.replaced(chunkX, chunkZ); // Halcyon - far view
+                 return;
+             }
+             throw new IllegalStateException();
+@@ -440,6 +452,7 @@ public final class RegionizedPlayerChunkLoader {
+             // Note: drop isAlive() check so that chunks properly unload client-side when the player dies
+             ((ChunkSystemChunkHolder)((ChunkSystemServerLevel)this.world).moonrise$getChunkTaskScheduler().chunkHolderManager
+                 .getChunkHolder(chunkX, chunkZ).vanillaChunkHolder).moonrise$removeReceivedChunk(this.player);
++            if (this.removed || !this.farView.keep(chunkX, chunkZ)) // Halcyon - far view
+             this.player.connection.send(new ClientboundForgetLevelChunkPacket(new ChunkPos(chunkX, chunkZ)));
+             // Paper start - PlayerChunkUnloadEvent
+             if (io.papermc.paper.event.packet.PlayerChunkUnloadEvent.getHandlerList().getRegisteredListeners().length > 0) {
+@@ -873,7 +886,7 @@ public final class RegionizedPlayerChunkLoader {
+             final int sendViewDistance = getSendViewDistance(loadViewDistance, clientViewDistance, playerDistances.sendViewDistance, worldDistances.sendViewDistance);
+ 
+             // send view distances
+-            this.player.connection.send(this.updateClientChunkRadius(sendViewDistance));
++            this.player.connection.send(this.updateClientChunkRadius(this.farView.distance(sendViewDistance, clientViewDistance))); // Halcyon - far view
+             this.player.connection.send(this.updateClientSimulationDistance(tickViewDistance));
+ 
+             // add to distance maps
+@@ -925,6 +938,8 @@ public final class RegionizedPlayerChunkLoader {
+             final int clientViewDistance = getClientViewDistance(this.player);
+             final int sendViewDistance = getSendViewDistance(loadViewDistance, clientViewDistance, playerDistances.sendViewDistance, worldDistances.sendViewDistance);
+ 
++            final int farDistance = this.farView.distance(sendViewDistance, clientViewDistance); // Halcyon - far view
++
+             final ChunkPos playerPos = this.player.chunkPosition();
+             final boolean canGenerateChunks = this.canPlayerGenerateChunks();
+             final int currentChunkX = playerPos.x;
+@@ -938,6 +953,7 @@ public final class RegionizedPlayerChunkLoader {
+                 sendViewDistance == this.lastSendDistance
+                     && loadViewDistance == this.lastLoadDistance
+                     && tickViewDistance == this.lastTickDistance
++                    && farDistance == this.lastFarDistance // Halcyon - far view
+ 
+                     // has our chunk stayed the same?
+                     && prevChunkX == currentChunkX
+@@ -950,6 +966,8 @@ public final class RegionizedPlayerChunkLoader {
+                 return;
+             }
+ 
++            this.lastFarDistance = farDistance; // Halcyon - far view
++            this.farView.center(currentChunkX, currentChunkZ, sendViewDistance, farDistance); // Halcyon - far view
+             // update distance maps
+             this.broadcastMap.update(currentChunkX, currentChunkZ, sendViewDistance + 1);
+             this.loadTicketCleanup.update(currentChunkX, currentChunkZ, loadViewDistance + 1);
+@@ -960,8 +978,9 @@ public final class RegionizedPlayerChunkLoader {
+ 
+             // update VDs for client
+             // this should be after the distance map updates, as they will send unload packets
+-            if (this.lastSentChunkRadius != sendViewDistance) {
+-                this.player.connection.send(this.updateClientChunkRadius(sendViewDistance));
++            this.farView.dropOutOfRange(); // Halcyon - far view
++            if (this.lastSentChunkRadius != farDistance) { // Halcyon - far view
++                this.player.connection.send(this.updateClientChunkRadius(farDistance)); // Halcyon - far view
+             }
+             if (this.lastSentSimulationDistance != tickViewDistance) {
+                 this.player.connection.send(this.updateClientSimulationDistance(tickViewDistance));
+diff --git a/net/minecraft/network/protocol/game/ClientboundLevelChunkPacketData.java b/net/minecraft/network/protocol/game/ClientboundLevelChunkPacketData.java
+index eca3b429d0456c36d9be786d6cca7ae1b92292e1..b5105b63969c9b351ff9428c39d34f6921622ac4 100644
+--- a/net/minecraft/network/protocol/game/ClientboundLevelChunkPacketData.java
++++ b/net/minecraft/network/protocol/game/ClientboundLevelChunkPacketData.java
+@@ -136,6 +136,13 @@ public class ClientboundLevelChunkPacketData {
+         }
+     }
+ 
++    // Halcyon - far view
++    public ClientboundLevelChunkPacketData(Map<Heightmap.Types, long[]> heightmaps, byte[] blocks) {
++        this.heightmaps = heightmaps;
++        this.buffer = blocks;
++        this.blockEntitiesData = List.of();
++    }
++
+     public ClientboundLevelChunkPacketData(RegistryFriendlyByteBuf buffer, int x, int z) {
+         this.heightmaps = HEIGHTMAPS_STREAM_CODEC.decode(buffer);
+         int varInt = buffer.readVarInt();
+diff --git a/net/minecraft/network/protocol/game/ClientboundLevelChunkWithLightPacket.java b/net/minecraft/network/protocol/game/ClientboundLevelChunkWithLightPacket.java
+index 99f570ab1301896af5f30b21ced3c0bf5033b6d4..b6fc86d6dff6bffe24b4dec2793f39f217177b13 100644
+--- a/net/minecraft/network/protocol/game/ClientboundLevelChunkWithLightPacket.java
++++ b/net/minecraft/network/protocol/game/ClientboundLevelChunkWithLightPacket.java
+@@ -82,6 +82,16 @@ public class ClientboundLevelChunkWithLightPacket implements Packet<ClientGamePa
+         levelChunk.getLevel().chunkPacketBlockController.modifyBlocks(this, levelChunk.getLevel().chunkPacketBlockController.getChunkPacketInfo(this, levelChunk), player);
+     }
+ 
++    // Halcyon - far view: already hidden, there is no chunk to it
++    public ClientboundLevelChunkWithLightPacket(int x, int z, ClientboundLevelChunkPacketData chunkData, ClientboundLightUpdatePacketData lightData) {
++        this.x = x;
++        this.z = z;
++        this.levelChunk = null;
++        this.chunkData = chunkData;
++        this.lightData = lightData;
++        this.setReady(true);
++    }
++
+     private ClientboundLevelChunkWithLightPacket(RegistryFriendlyByteBuf buffer) {
+         this.x = buffer.readInt();
+         this.z = buffer.readInt();
+diff --git a/net/minecraft/network/protocol/game/ClientboundLightUpdatePacketData.java b/net/minecraft/network/protocol/game/ClientboundLightUpdatePacketData.java
+index a0b54f3a3d11e0f0f1cb806406a870ba36da8f07..be53e395b2480d6f7f3028d1eac243ad14f41fb6 100644
+--- a/net/minecraft/network/protocol/game/ClientboundLightUpdatePacketData.java
++++ b/net/minecraft/network/protocol/game/ClientboundLightUpdatePacketData.java
+@@ -42,6 +42,28 @@ public class ClientboundLightUpdatePacketData {
+         }
+     }
+ 
++    // Halcyon - far view
++    public ClientboundLightUpdatePacketData(ca.spottedleaf.moonrise.patches.starlight.light.SWMRNibbleArray[] sky, ca.spottedleaf.moonrise.patches.starlight.light.SWMRNibbleArray[] block) {
++        this.skyYMask = new BitSet();
++        this.blockYMask = new BitSet();
++        this.emptySkyYMask = new BitSet();
++        this.emptyBlockYMask = new BitSet();
++        this.skyUpdates = Lists.newArrayList();
++        this.blockUpdates = Lists.newArrayList();
++        for (int i = 0; i < sky.length; i++) this.addSection(sky[i].toVanillaNibble(), i, this.skyYMask, this.emptySkyYMask, this.skyUpdates);
++        for (int i = 0; i < block.length; i++) this.addSection(block[i].toVanillaNibble(), i, this.blockYMask, this.emptyBlockYMask, this.blockUpdates);
++    }
++
++    private void addSection(@Nullable DataLayer light, int index, BitSet mask, BitSet emptyMask, List<byte[]> updates) {
++        if (light == null) return;
++        if (light.isEmpty()) {
++            emptyMask.set(index);
++        } else {
++            mask.set(index);
++            updates.add(light.getData());
++        }
++    }
++
+     public ClientboundLightUpdatePacketData(FriendlyByteBuf buffer, int x, int z) {
+         this.skyYMask = buffer.readBitSet();
+         this.blockYMask = buffer.readBitSet();
+diff --git a/net/minecraft/server/network/ServerCommonPacketListenerImpl.java b/net/minecraft/server/network/ServerCommonPacketListenerImpl.java
+index ac7a2ce3db4b7e3b81dd28cd2163cfe982129c4d..a28d9280d8743bf8c375a66ba58b1fb959f451f1 100644
+--- a/net/minecraft/server/network/ServerCommonPacketListenerImpl.java
++++ b/net/minecraft/server/network/ServerCommonPacketListenerImpl.java
+@@ -111,6 +111,12 @@ public abstract class ServerCommonPacketListenerImpl implements net.minecraft.ne
+ 
+     @Override
+     public void handlePong(net.minecraft.network.protocol.common.ServerboundPongPacket packet) {
++        // Halcyon start - far view
++        if (this instanceof ServerGamePacketListenerImpl game) {
++            final var loader = game.player.moonrise$getChunkLoader();
++            if (loader != null) loader.getFarView().pong(packet.getId());
++        }
++        // Halcyon end - far view
+     }
+ 
+     // Paper start
+diff --git a/net/minecraft/world/level/chunk/LevelChunk.java b/net/minecraft/world/level/chunk/LevelChunk.java
+index f0cb60aac6997d5e3af509779514f2de5fa11c74..0af271e37effa2823c90c6c32cbd1a889fdc296d 100644
+--- a/net/minecraft/world/level/chunk/LevelChunk.java
++++ b/net/minecraft/world/level/chunk/LevelChunk.java
+@@ -231,8 +231,11 @@ public class LevelChunk extends ChunkAccess implements ca.spottedleaf.moonrise.p
+     }
+     // Paper end
+ 
++    public int hlcyChanges; // Halcyon - far view: another number than before means that the chunk has changed
++
+     @Override
+     public void markUnsaved() {
++        this.hlcyChanges++;
+         if (super.isUnsaved()) { super.markUnsaved(); return; } // Halcyon - faster block changes: no need to look through the scheduled ticks
+         boolean isUnsaved = this.isUnsaved();
+         super.markUnsaved();
