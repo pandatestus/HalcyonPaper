@@ -25,9 +25,12 @@ import net.minecraft.world.entity.item.PrimedTnt;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.ServerExplosion;
 import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.DoorBlock;
 import net.minecraft.world.level.block.SlabBlock;
 import net.minecraft.world.level.block.StairBlock;
+import net.minecraft.world.level.block.TrapDoorBlock;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.block.state.properties.DoubleBlockHalf;
 import net.minecraft.world.level.block.state.properties.SlabType;
 import net.minecraft.world.phys.Vec3;
 import org.bukkit.craftbukkit.block.CraftBlock;
@@ -100,6 +103,14 @@ public class CraftCoreHiderTest {
     }
 
     @Test
+    public void windowOfTrapdoorsShowsTheRoom() {
+        this.buildRoom(1);
+        for (BlockPos pos : BlockPos.betweenClosed(0, 8, 8, 0, 12, 12)) this.blocks.put(pos.immutable(), Blocks.OAK_TRAPDOOR.defaultBlockState().setValue(TrapDoorBlock.OPEN, true).setValue(TrapDoorBlock.FACING, Direction.EAST));
+        this.hider.calculateBlue(this.world);
+        assertFalse(this.hidden(new BlockPos(15, 15, 15)));
+    }
+
+    @Test
     public void explosionInWaterShowsNothing() {
         this.buildRoom(3);
         BlockPos water = new BlockPos(10, 2, 10); // below the room
@@ -140,6 +151,16 @@ public class CraftCoreHiderTest {
         assertFalse(this.hidden(stair));
         assertTrue(this.hidden(stair.east()));
         assertTrue(this.hidden(ROOM));
+    }
+
+    @Test
+    public void explosionShowsWhatIsBehindASpawner() {
+        this.buildRoom(1);
+        BlockPos spawner = new BlockPos(0, 10, 10);
+        this.blocks.put(spawner, Blocks.SPAWNER.defaultBlockState());
+        this.hider.notifyExplosion(this.world, new ArrayList<>(List.of(spawner, spawner.east())));
+        assertFalse(this.hidden(spawner.east()));
+        assertFalse(this.hidden(ROOM));
     }
 
     @Test
@@ -193,6 +214,31 @@ public class CraftCoreHiderTest {
         assertTrue(this.hidden(new BlockPos(1, 10, 10)));
     }
 
+    // whether something in the room is shown through this block in the hull
+    private boolean shows(BlockState hole) {
+        this.buildHole(hole);
+        return !this.hidden(new BlockPos(1, 10, 10));
+    }
+
+    @Test
+    public void onlyRealGapsAreSeeThrough() {
+        assertTrue(this.shows(Blocks.SPAWNER.defaultBlockState()), "has holes");
+        assertTrue(this.shows(Blocks.IRON_BARS.defaultBlockState()));
+        assertTrue(this.shows(Blocks.WHITE_STAINED_GLASS.defaultBlockState()));
+        assertFalse(this.shows(Blocks.WHITE_SHULKER_BOX.defaultBlockState()));
+        assertFalse(this.shows(Blocks.POWDER_SNOW.defaultBlockState()));
+        assertTrue(this.shows(Blocks.SPRUCE_TRAPDOOR.defaultBlockState()), "lies on the ground");
+        // stands in the hole, closed on the side to the room or outside
+        for (Direction facing : new Direction[]{Direction.EAST, Direction.WEST}) {
+            assertFalse(this.shows(Blocks.SPRUCE_TRAPDOOR.defaultBlockState().setValue(TrapDoorBlock.OPEN, true).setValue(TrapDoorBlock.FACING, facing)), "no holes");
+            assertTrue(this.shows(Blocks.OAK_TRAPDOOR.defaultBlockState().setValue(TrapDoorBlock.OPEN, true).setValue(TrapDoorBlock.FACING, facing)), "holes");
+            BlockState door = Blocks.OAK_DOOR.defaultBlockState().setValue(DoorBlock.FACING, facing);
+            assertFalse(this.shows(door));
+            assertTrue(this.shows(door.setValue(DoorBlock.HALF, DoubleBlockHalf.UPPER)), "window");
+            assertTrue(this.shows(door.setValue(DoorBlock.OPEN, true)), "open door");
+        }
+    }
+
     @Test
     public void slabsAboveEachOtherLeaveNoGap() {
         // one block of the hull is missing, two slabs behind it cover the same height
@@ -211,7 +257,7 @@ public class CraftCoreHiderTest {
         BlockPos hole = new BlockPos(0, 10, 10);
         this.blocks.remove(hole);
         List<BlockPos> through = new ArrayList<>();
-        new HlcySight(this.level, new HlcyRegion(0, 0, 0, MAX, MAX, MAX), state -> state.getOcclusionShape()).visibleThrough(hole, pos -> true, through::add);
+        new HlcySight(this.level, new HlcyRegion(0, 0, 0, MAX, MAX, MAX), HlcyOpaque::boxes).visibleThrough(hole, pos -> true, through::add);
         assertTrue(through.contains(new BlockPos(5, 12, 12)));
         assertTrue(through.contains(new BlockPos(7, 10, 10)));
         assertFalse(through.contains(new BlockPos(8, 10, 10)));

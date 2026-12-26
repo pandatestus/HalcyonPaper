@@ -14,28 +14,23 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.server.level.HlcyRegion;
 import net.minecraft.world.level.BlockGetter;
 import net.minecraft.world.level.block.state.BlockState;
-import net.minecraft.world.phys.AABB;
-import net.minecraft.world.phys.shapes.Shapes;
-import net.minecraft.world.phys.shapes.VoxelShape;
 
 // Halcyon - what somebody outside of a region sees of it, from the sides and from above. Reads every block at most once, so use a new one after changes.
 final class HlcySight {
 
     // the first rays run straight along the axes, the others in all directions
-    private static final int STRAIGHT = 20, ALL = 1024, STARTS = 4;
+    private static final int STRAIGHT = 320, ALL = STRAIGHT + 1024, STARTS = 4;
 
     private static final double[] RAYS = new double[ALL * 6]; // start inside of the block, direction
-    private static final double[] OPEN = {}, FULL = {}; // a block with another shape has min and max of its boxes
-    private static final double EPSILON = 1.0E-4; // no gap between two boxes
 
     static {
         int i = 0;
         int[][] straight = {{1, 0, 0}, {-1, 0, 0}, {0, 0, 1}, {0, 0, -1}, {0, 1, 0}};
-        for (int[] direction : straight)
-            for (int corner = 0; corner < 4; corner++) { // not in the middle, there is the edge of a slab
-                double a = (corner & 1) == 0 ? 0.3 : 0.7, b = corner < 2 ? 0.3 : 0.7;
-                for (double value : new double[]{a, direction[1] == 0 ? b : 0.5, direction[2] == 0 && direction[1] == 0 ? a : b, direction[0], direction[1], direction[2]}) RAYS[i++] = value;
-            }
+        for (int start = 0; start < 64; start++) { // through 8x8 of the 16x16 pixels of a side, that finds the holes of trapdoors and grates
+            double a = pixel(start % 8), b = pixel(start / 8);
+            for (int[] direction : straight)
+                for (double value : new double[]{a, direction[1] == 0 ? b : 0.5, direction[0] == 0 ? b : a, direction[0], direction[1], direction[2]}) RAYS[i++] = value;
+        }
         Random random = new Random(1); // always the same rays, so the same wargear always looks the same
         while (i < RAYS.length) {
             for (int axis = 0; axis < 3; axis++) RAYS[i++] = random.nextDouble();
@@ -43,16 +38,20 @@ final class HlcySight {
         }
     }
 
+    private static double pixel(int i) {
+        return (i * 2 + i / 4 + 0.5) / 16;
+    }
+
     private final BlockGetter level;
-    private final Function<BlockState, VoxelShape> shape;
+    private final Function<BlockState, double[]> opaque;
     private final int minX, minY, minZ, sizeX, sizeY, sizeZ;
     private final double[][] blocks; // null: not read yet
     private final Map<BlockState, double[]> boxes = new HashMap<>();
 
-    /** shape: what of a block nobody can look through */
-    HlcySight(BlockGetter level, HlcyRegion region, Function<BlockState, VoxelShape> shape) {
+    /** opaque: what of a block nobody can look through, see HlcyOpaque */
+    HlcySight(BlockGetter level, HlcyRegion region, Function<BlockState, double[]> opaque) {
         this.level = level;
-        this.shape = shape;
+        this.opaque = opaque;
         this.minX = region.minX();
         this.minY = region.minY();
         this.minZ = region.minZ();
@@ -83,7 +82,7 @@ final class HlcySight {
             for (int i = 0; i < count; i++) {
                 int from = edge[i];
                 found.accept(this.pos(this.x(from), this.y(from), this.z(from)));
-                if (this.blocks[from] == FULL) continue;
+                if (this.blocks[from] == HlcyOpaque.FULL) continue;
                 this.neighbours(from, index -> {
                     if (sights[index] != null || straight && checked[index]) return;
                     checks.add(new Check(index, straight ? STRAIGHT : checked[index] ? 0 : ALL, straight ? null : sights[from]));
@@ -121,7 +120,7 @@ final class HlcySight {
         for (int i = 0; i < queue.size(); i++) {
             int from = queue.getInt(i);
             found.accept(this.pos(this.x(from), this.y(from), this.z(from)));
-            if (this.block(this.x(from), this.y(from), this.z(from)) == FULL) continue;
+            if (this.block(this.x(from), this.y(from), this.z(from)) == HlcyOpaque.FULL) continue;
             this.neighbours(from, index -> {
                 if (checked[index] || !hidden.test(this.pos(this.x(index), this.y(index), this.z(index)))) return;
                 checked[index] = true;
@@ -201,8 +200,8 @@ final class HlcySight {
             }
             if (passed != null) passed.accept(this.pos(blockX, blockY, blockZ));
             double[] block = this.block(blockX, blockY, blockZ);
-            if (block == OPEN) continue;
-            if (block == FULL || hits(block, x + startX - blockX, y + startY - blockY, z + startZ - blockZ, dirX, dirY, dirZ)) return false;
+            if (block == HlcyOpaque.OPEN) continue;
+            if (block == HlcyOpaque.FULL || hits(block, x + startX - blockX, y + startY - blockY, z + startZ - blockZ, dirX, dirY, dirZ)) return false;
         }
     }
 
@@ -220,19 +219,8 @@ final class HlcySight {
     private double[] block(int x, int y, int z) {
         int index = this.index(x, y, z);
         double[] block = this.blocks[index];
-        if (block == null) this.blocks[index] = block = this.boxes.computeIfAbsent(this.level.getBlockState(this.pos(x, y, z)), state -> boxes(this.shape.apply(state)));
+        if (block == null) this.blocks[index] = block = this.boxes.computeIfAbsent(this.level.getBlockState(this.pos(x, y, z)), this.opaque);
         return block;
-    }
-
-    private static double[] boxes(VoxelShape shape) {
-        if (shape.isEmpty()) return OPEN;
-        if (shape == Shapes.block() || net.minecraft.world.level.block.Block.isShapeFullBlock(shape)) return FULL;
-        List<AABB> list = shape.toAabbs();
-        double[] boxes = new double[list.size() * 6];
-        int i = 0;
-        for (AABB box : list)
-            for (double value : new double[]{box.minX - EPSILON, box.minY - EPSILON, box.minZ - EPSILON, box.maxX + EPSILON, box.maxY + EPSILON, box.maxZ + EPSILON}) boxes[i++] = value;
-        return boxes;
     }
 
     private int index(int x, int y, int z) {

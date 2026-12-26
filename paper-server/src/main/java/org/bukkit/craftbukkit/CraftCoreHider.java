@@ -33,8 +33,6 @@ import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.LevelChunk;
-import net.minecraft.world.phys.shapes.Shapes;
-import net.minecraft.world.phys.shapes.VoxelShape;
 import org.bukkit.Bukkit;
 import org.bukkit.Location;
 import org.bukkit.Material;
@@ -153,16 +151,16 @@ public class CraftCoreHider implements CoreHider {
         if (type.isAir()) return false;
         if (!block.getFluidState().isEmpty()) return false;
         if (fallingBlocks.contains(type)) return false;
-        if (type.isOccluding()) return true;
+        if (type.isOccluding()) return HlcyOpaque.boxes(block) == HlcyOpaque.FULL; // a spawner has holes
         return BlockHider.getBlocks().contains(type);
     };
 
-    // what of a block nobody can look through: its real shape, nothing of glass and the like
-    private static VoxelShape opaqueShape(BlockState state) {
+    // what of a block nobody can look through, at the exact places
+    private static double[] opaque(BlockState state) {
         Material type = state.getBukkitMaterial();
-        if (type.isAir() || state.liquid() || fallingBlocks.contains(type)) return Shapes.empty();
-        if (type.isOccluding() || BlockHider.getBlocks().contains(type)) return Shapes.block(); // the tech hider shows a full block there
-        return state.getOcclusionShape();
+        if (type.isAir() || state.liquid() || fallingBlocks.contains(type)) return HlcyOpaque.OPEN;
+        if (BlockHider.getBlocks().contains(type)) return HlcyOpaque.FULL; // the tech hider shows a full block there
+        return HlcyOpaque.boxes(state);
     }
 
     public void applyRayTrace() {
@@ -214,7 +212,7 @@ public class CraftCoreHider implements CoreHider {
     private void rayTraceSingleBlock(World world, HlcyRegion region, ObjectOpenHashSet<BlockPos> unhidden, BlockPos pos) {
         Map<SectionPos, List<BlockPos>> changedBySection = new HashMap<>();
 
-        new HlcySight(((CraftWorld) world).getHandle(), region, CraftCoreHider::opaqueShape).visibleThrough(pos, block -> !unhidden.contains(block), visible -> {
+        new HlcySight(((CraftWorld) world).getHandle(), region, CraftCoreHider::opaque).visibleThrough(pos, block -> !unhidden.contains(block), visible -> {
             if (unhidden.add(visible)) changedBySection.computeIfAbsent(SectionPos.of(visible), k -> new ArrayList<>()).add(visible);
         });
 
@@ -247,7 +245,7 @@ public class CraftCoreHider implements CoreHider {
     private static BlockPos calculate(World world, HlcyRegion region, ObjectOpenHashSet<BlockPos> unhidden, Long2IntOpenHashMap chamberByPos, List<LongArrayList> chambers, Set<Integer> unhiddenChambers) {
         unhidden.clear();
         unhiddenChambers.clear();
-        HlcySight sight = new HlcySight(((CraftWorld) world).getHandle(), region, CraftCoreHider::opaqueShape);
+        HlcySight sight = new HlcySight(((CraftWorld) world).getHandle(), region, CraftCoreHider::opaque);
 
         // only straight rays decide about whole rooms, otherwise a small hole would show a big room
         sight.visible(true, unhidden::add);
@@ -434,7 +432,7 @@ public class CraftCoreHider implements CoreHider {
         }
         for (int i = 0; i < shown.size() && !hidden.isEmpty(); i++) {
             BlockPos pos = shown.get(i);
-            if (!opaqueShape(level.getBlockState(pos)).isEmpty()) continue; // a stair in the hull is shown, but not what is behind it
+            if (!HlcyOpaque.seeThrough(opaque(level.getBlockState(pos)))) continue; // a stair in the hull is shown, but not what is behind it
             for (int side = 0; side < 6; side++) {
                 long neighbour = BlockPos.asLong(pos.getX() + DX[side], pos.getY() + DY[side], pos.getZ() + DZ[side]);
                 if (hidden.remove(neighbour)) shown.add(BlockPos.of(neighbour));
@@ -459,7 +457,7 @@ public class CraftCoreHider implements CoreHider {
 
             BlockState state = level.getBlockState(pos);
             if (isBlockedNMS.test(state)) continue;
-            boolean open = opaqueShape(state).isEmpty(); // walls of a room do not open it
+            boolean open = HlcyOpaque.seeThrough(opaque(state)); // walls of a room do not open it
 
             boolean addedBlue = isInsideBlue && unhiddenBlue.add(pos);
             boolean addedRed = isInsideRed && unhiddenRed.add(pos);
