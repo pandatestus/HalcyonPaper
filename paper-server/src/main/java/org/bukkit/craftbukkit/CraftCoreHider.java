@@ -33,11 +33,12 @@ import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.LevelChunk;
+import net.minecraft.world.phys.shapes.Shapes;
+import net.minecraft.world.phys.shapes.VoxelShape;
 import org.bukkit.Bukkit;
 import org.bukkit.Location;
 import org.bukkit.Material;
 import org.bukkit.World;
-import org.bukkit.block.Block;
 import org.bukkit.entity.Player;
 
 public class CraftCoreHider implements CoreHider {
@@ -147,15 +148,6 @@ public class CraftCoreHider implements CoreHider {
         Material.LIME_CONCRETE_POWDER, Material.GREEN_CONCRETE_POWDER, Material.WHITE_CONCRETE_POWDER, Material.ORANGE_CONCRETE_POWDER
     );
 
-    private static final Predicate<Block> isBlocked = block -> {
-        org.bukkit.Material type = block.getType();
-        if (type.isAir()) return false;
-        if (block.isLiquid()) return false;
-        if (fallingBlocks.contains(type)) return false;
-        if (type.isOccluding()) return true;
-        return BlockHider.getBlocks().contains(type);
-    };
-
     private static final Predicate<BlockState> isBlockedNMS = block -> {
         org.bukkit.Material type = block.getBukkitMaterial();
         if (type.isAir()) return false;
@@ -164,6 +156,14 @@ public class CraftCoreHider implements CoreHider {
         if (type.isOccluding()) return true;
         return BlockHider.getBlocks().contains(type);
     };
+
+    // what of a block nobody can look through: its real shape, nothing of glass and the like
+    private static VoxelShape opaqueShape(BlockState state) {
+        Material type = state.getBukkitMaterial();
+        if (type.isAir() || state.liquid() || fallingBlocks.contains(type)) return Shapes.empty();
+        if (type.isOccluding() || BlockHider.getBlocks().contains(type)) return Shapes.block(); // the tech hider shows a full block there
+        return state.getOcclusionShape();
+    }
 
     public void applyRayTrace() {
         World world = Bukkit.getWorld("world");
@@ -214,55 +214,9 @@ public class CraftCoreHider implements CoreHider {
     private void rayTraceSingleBlock(World world, HlcyRegion region, ObjectOpenHashSet<BlockPos> unhidden, BlockPos pos) {
         Map<SectionPos, List<BlockPos>> changedBySection = new HashMap<>();
 
-        //Front
-        for (int z = region.minZ(); z <= region.maxZ(); z++) {
-            Block block = world.getBlockAt(pos.getX(), pos.getY(), z);
-            BlockPos unhiddenPos = new BlockPos(pos.getX(), pos.getY(), z);
-            if (unhidden.add(unhiddenPos)) {
-                changedBySection.computeIfAbsent(SectionPos.of(unhiddenPos), k -> new ArrayList<>()).add(unhiddenPos);
-            }
-            if (isBlocked.test(block)) break;
-        }
-
-        //Back
-        for (int z = region.maxZ(); z >= region.minZ(); z--) {
-            Block block = world.getBlockAt(pos.getX(), pos.getY(), z);
-            BlockPos unhiddenPos = new BlockPos(pos.getX(), pos.getY(), z);
-            if (unhidden.add(unhiddenPos)) {
-                changedBySection.computeIfAbsent(SectionPos.of(unhiddenPos), k -> new ArrayList<>()).add(unhiddenPos);
-            }
-            if (isBlocked.test(block)) break;
-        }
-
-        //Top
-        for (int y = region.maxY(); y >= region.minY(); y--) {
-            Block block = world.getBlockAt(pos.getX(), y, pos.getZ());
-            BlockPos unhiddenPos = new BlockPos(pos.getX(), y, pos.getZ());
-            if (unhidden.add(unhiddenPos)) {
-                changedBySection.computeIfAbsent(SectionPos.of(unhiddenPos), k -> new ArrayList<>()).add(unhiddenPos);
-            }
-            if (isBlocked.test(block)) break;
-        }
-
-        //Right
-        for (int x = region.minX(); x <= region.maxX(); x++) {
-            Block block = world.getBlockAt(x, pos.getY(), pos.getZ());
-            BlockPos unhiddenPos = new BlockPos(x, pos.getY(), pos.getZ());
-            if (unhidden.add(unhiddenPos)) {
-                changedBySection.computeIfAbsent(SectionPos.of(unhiddenPos), k -> new ArrayList<>()).add(unhiddenPos);
-            }
-            if (isBlocked.test(block)) break;
-        }
-
-        //Left
-        for (int x = region.maxX(); x >= region.minX(); x--) {
-            Block block = world.getBlockAt(x, pos.getY(), pos.getZ());
-            BlockPos unhiddenPos = new BlockPos(x, pos.getY(), pos.getZ());
-            if (unhidden.add(unhiddenPos)) {
-                changedBySection.computeIfAbsent(SectionPos.of(unhiddenPos), k -> new ArrayList<>()).add(unhiddenPos);
-            }
-            if (isBlocked.test(block)) break;
-        }
+        new HlcySight(((CraftWorld) world).getHandle(), region, CraftCoreHider::opaqueShape).visibleThrough(pos, block -> !unhidden.contains(block), visible -> {
+            if (unhidden.add(visible)) changedBySection.computeIfAbsent(SectionPos.of(visible), k -> new ArrayList<>()).add(visible);
+        });
 
         if (!changedBySection.isEmpty()) {
             ServerLevel level = ((CraftWorld) world).getHandle();
@@ -281,173 +235,33 @@ public class CraftCoreHider implements CoreHider {
             && (!(entity instanceof ServerPlayer) || shouldHideCore(BlockPos.containing(entity.getEyePosition()), player.getUUID())); // players only with feet and head
     }
 
-    void calculateBlue(org.bukkit.World world) {
-        unhiddenBlue.clear();
-        unhiddenBlueChambers.clear();
-        if (blue != null) {
-            //Front
-            for (int x = blue.minX(); x <= blue.maxX(); x++) {
-                for (int y = blue.minY(); y <= blue.maxY(); y++) {
-                    for (int z = blue.maxZ(); z >= blue.minZ(); z--) {
-                        Block block = world.getBlockAt(x, y, z);
-                        unhiddenBlue.add(new BlockPos(x, y, z));
-                        if (isBlocked.test(block)) {
-                            break;
-                        }
-                    }
-                }
-            }
-            //LeftSide
-            for (int y = blue.minY(); y <= blue.maxY(); y++) {
-                for (int z = blue.minZ(); z <= blue.maxZ(); z++) {
-                    for (int x = blue.minX(); x <= blue.maxX(); x++) {
-                        Block block = world.getBlockAt(x, y, z);
-                        unhiddenBlue.add(new BlockPos(x, y, z));
-                        if (isBlocked.test(block)) {
-                            break;
-                        }
-                    }
-                }
-            }
-            //RightSide
-            for (int y = blue.minY(); y <= blue.maxY(); y++) {
-                for (int z = blue.minZ(); z <= blue.maxZ(); z++) {
-                    for (int x = blue.maxX(); x >= blue.minX(); x--) {
-                        Block block = world.getBlockAt(x, y, z);
-                        unhiddenBlue.add(new BlockPos(x, y, z));
-                        if (isBlocked.test(block)) {
-                            break;
-                        }
-                    }
-                }
-            }
-            //BackSite
-            for (int x = blue.minX(); x <= blue.maxX(); x++) {
-                for (int y = blue.minY(); y <= blue.maxY(); y++) {
-                    for (int z = blue.minZ(); z <= blue.maxZ(); z++) {
-                        Block block = world.getBlockAt(x, y, z);
-                        unhiddenBlue.add(new BlockPos(x, y, z));
-                        if (isBlocked.test(block)) {
-                            break;
-                        }
-                    }
-                }
-            }
-            //Top
-            for (int x = blue.minX(); x <= blue.maxX(); x++) {
-                for (int z = blue.minZ(); z <= blue.maxZ(); z++) {
-                    for (int y = blue.maxY(); y >= blue.minY(); y--) {
-                        Block block = world.getBlockAt(x, y, z);
-                        unhiddenBlue.add(new BlockPos(x, y, z));
-                        if (isBlocked.test(block)) {
-                            blueSignPos = new BlockPos(x, y - 1, z);
-                            break;
-                        }
-                    }
-                }
-            }
-
-            //AIR
-            calculateChambers(world, blue, blueChamberByPos, blueChambers);
-            addUnhiddenChambers(world, blueChambers, blueChamberByPos, unhiddenBlue, unhiddenBlueChambers);
-
-            outer:
-            for (int x = blue.minX(); x <= blue.maxX(); x++) {
-                for (int y = blue.minY(); y <= blue.maxY(); y++) {
-                    for (int z = blue.minZ(); z <= blue.maxZ(); z++) {
-                        BlockPos pos = new BlockPos(x, y, z);
-                        if (!unhiddenBlue.contains(pos)) {
-                            blueSignPos = pos;
-                            break outer;
-                        }
-                    }
-                }
-            }
-        }
+    void calculateBlue(World world) {
+        if (blue != null) blueSignPos = calculate(world, blue, unhiddenBlue, blueChamberByPos, blueChambers, unhiddenBlueChambers);
     }
 
-    private void calculateRed(org.bukkit.World world) {
-        unhiddenRed.clear();
-        unhiddenRedChambers.clear();
-        if (red != null) {
-            //Front
-            for (int x = red.minX(); x <= red.maxX(); x++) {
-                for (int y = red.minY(); y <= red.maxY(); y++) {
-                    for (int z = red.minZ(); z <= red.maxZ(); z++) {
-                        Block block = world.getBlockAt(x, y, z);
-                        unhiddenRed.add(new BlockPos(x, y, z));
-                        if (isBlocked.test(block)) {
-                            break;
-                        }
-                    }
-                }
-            }
-            //LeftSide
-            for (int y = red.minY(); y <= red.maxY(); y++) {
-                for (int z = red.minZ(); z <= red.maxZ(); z++) {
-                    for (int x = red.minX(); x <= red.maxX(); x++) {
-                        Block block = world.getBlockAt(x, y, z);
-                        unhiddenRed.add(new BlockPos(x, y, z));
-                        if (isBlocked.test(block)) {
-                            break;
-                        }
-                    }
-                }
-            }
-            //RightSide
-            for (int y = red.minY(); y <= red.maxY(); y++) {
-                for (int z = red.minZ(); z <= red.maxZ(); z++) {
-                    for (int x = red.maxX(); x >= red.minX(); x--) {
-                        Block block = world.getBlockAt(x, y, z);
-                        unhiddenRed.add(new BlockPos(x, y, z));
-                        if (isBlocked.test(block)) {
-                            break;
-                        }
-                    }
-                }
-            }
-            //BackSite
-            for (int x = red.minX(); x <= red.maxX(); x++) {
-                for (int y = red.minY(); y <= red.maxY(); y++) {
-                    for (int z = red.maxZ(); z >= red.minZ(); z--) {
-                        Block block = world.getBlockAt(x, y, z);
-                        unhiddenRed.add(new BlockPos(x, y, z));
-                        if (isBlocked.test(block)) {
-                            break;
-                        }
-                    }
-                }
-            }
-            //Top
-            for (int x = red.minX(); x <= red.maxX(); x++) {
-                for (int z = red.minZ(); z <= red.maxZ(); z++) {
-                    for (int y = red.maxY(); y >= red.minY(); y--) {
-                        Block block = world.getBlockAt(x, y, z);
-                        unhiddenRed.add(new BlockPos(x, y, z));
-                        if (isBlocked.test(block)) {
-                            break;
-                        }
-                    }
-                }
-            }
+    private void calculateRed(World world) {
+        if (red != null) redSignPos = calculate(world, red, unhiddenRed, redChamberByPos, redChambers, unhiddenRedChambers);
+    }
 
-            //AIR
-            calculateChambers(world, red, redChamberByPos, redChambers);
-            addUnhiddenChambers(world, redChambers, redChamberByPos, unhiddenRed, unhiddenRedChambers);
+    /** Returns the place for the sign: the first one that is hidden, or null. */
+    private static BlockPos calculate(World world, HlcyRegion region, ObjectOpenHashSet<BlockPos> unhidden, Long2IntOpenHashMap chamberByPos, List<LongArrayList> chambers, Set<Integer> unhiddenChambers) {
+        unhidden.clear();
+        unhiddenChambers.clear();
+        HlcySight sight = new HlcySight(((CraftWorld) world).getHandle(), region, CraftCoreHider::opaqueShape);
 
-            outer:
-            for (int x = red.minX(); x <= red.maxX(); x++) {
-                for (int y = red.minY(); y <= red.maxY(); y++) {
-                    for (int z = red.minZ(); z <= red.maxZ(); z++) {
-                        BlockPos pos = new BlockPos(x, y, z);
-                        if (!unhiddenRed.contains(pos)) {
-                            redSignPos = pos;
-                            break outer;
-                        }
-                    }
+        // only straight rays decide about whole rooms, otherwise a small hole would show a big room
+        sight.visible(true, unhidden::add);
+        calculateChambers(world, region, chamberByPos, chambers);
+        addUnhiddenChambers(world, chambers, chamberByPos, unhidden, unhiddenChambers);
+        sight.visible(false, unhidden::add);
+
+        for (int x = region.minX(); x <= region.maxX(); x++)
+            for (int y = region.minY(); y <= region.maxY(); y++)
+                for (int z = region.minZ(); z <= region.maxZ(); z++) {
+                    BlockPos pos = new BlockPos(x, y, z);
+                    if (!unhidden.contains(pos)) return pos;
                 }
-            }
-        }
+        return null;
     }
 
     private static final int[] DX = {0, 0, -1, 1, 0, 0};

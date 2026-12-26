@@ -7,6 +7,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
+import static org.mockito.Mockito.withSettings;
 
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -15,6 +16,8 @@ import java.util.Map;
 import java.util.UUID;
 import java.util.function.Predicate;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
+import net.minecraft.server.level.HlcyRegion;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.entity.Entity;
@@ -22,7 +25,10 @@ import net.minecraft.world.entity.item.PrimedTnt;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.ServerExplosion;
 import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.SlabBlock;
+import net.minecraft.world.level.block.StairBlock;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.block.state.properties.SlabType;
 import net.minecraft.world.phys.Vec3;
 import org.bukkit.craftbukkit.block.CraftBlock;
 import org.bukkit.support.environment.Normal;
@@ -37,8 +43,8 @@ public class CraftCoreHiderTest {
 
     private final Map<BlockPos, BlockState> blocks = new HashMap<>();
     private final CraftCoreHider hider = new CraftCoreHider();
-    private final ServerLevel level = mock(ServerLevel.class);
-    private final CraftWorld world = mock(CraftWorld.class);
+    private final ServerLevel level = mock(ServerLevel.class, withSettings().stubOnly()); // recording every call takes minutes
+    private final CraftWorld world = mock(CraftWorld.class, withSettings().stubOnly());
 
     @BeforeEach
     public void setUp() {
@@ -133,11 +139,75 @@ public class CraftCoreHiderTest {
         assertFalse(this.hidden(ROOM));
     }
 
+    // everything is solid, except a hole in the hull and a room behind it
+    private void buildHole(BlockState hole) {
+        this.build(pos -> true);
+        for (BlockPos pos : BlockPos.betweenClosed(1, 8, 8, 6, 12, 12)) this.blocks.remove(pos);
+        this.blocks.put(new BlockPos(0, 10, 10), hole);
+        this.hider.calculateBlue(this.world);
+    }
+
+    @Test
+    public void holeShowsWhatIsVisibleAtAnAngle() {
+        this.buildHole(Blocks.AIR.defaultBlockState());
+        assertFalse(this.hidden(new BlockPos(7, 10, 10)), "straight");
+        assertFalse(this.hidden(new BlockPos(5, 12, 12)), "at an angle");
+        assertFalse(this.hidden(new BlockPos(7, 12, 12)), "wall at an angle");
+        assertTrue(this.hidden(new BlockPos(1, 12, 12)), "beside the hole");
+        assertTrue(this.hidden(new BlockPos(8, 10, 10)), "behind the wall");
+    }
+
+    @Test
+    public void realShapesOfBlocksCount() {
+        BlockPos up = new BlockPos(6, 12, 10), down = new BlockPos(6, 9, 10);
+        this.buildHole(Blocks.STONE_SLAB.defaultBlockState()); // only the upper half is open
+        assertFalse(this.hidden(up));
+        assertFalse(this.hidden(down));
+        this.buildHole(Blocks.STONE_SLAB.defaultBlockState().setValue(SlabBlock.TYPE, SlabType.DOUBLE));
+        assertTrue(this.hidden(new BlockPos(1, 10, 10)));
+        this.buildHole(Blocks.STONE_STAIRS.defaultBlockState()); // closed to the north, open to the east and west
+        assertFalse(this.hidden(up));
+        this.buildHole(Blocks.STONE_STAIRS.defaultBlockState().setValue(StairBlock.FACING, Direction.EAST)); // the high half closes the hole
+        assertTrue(this.hidden(new BlockPos(1, 10, 10)));
+        this.buildHole(Blocks.GLASS.defaultBlockState());
+        assertFalse(this.hidden(up));
+        this.buildHole(Blocks.WHITE_CONCRETE_POWDER.defaultBlockState());
+        assertFalse(this.hidden(up));
+        this.buildHole(Blocks.WHITE_CONCRETE.defaultBlockState());
+        assertTrue(this.hidden(new BlockPos(1, 10, 10)));
+        this.buildHole(Blocks.LEVER.defaultBlockState()); // the tech hider shows a full block
+        assertTrue(this.hidden(new BlockPos(1, 10, 10)));
+    }
+
+    @Test
+    public void slabsAboveEachOtherLeaveNoGap() {
+        // one block of the hull is missing, two slabs behind it cover the same height
+        this.build(pos -> !pos.equals(new BlockPos(0, 10, 10)) && (pos.getX() < 3 || pos.getX() > 8 || pos.getY() < 8 || pos.getY() > 12 || pos.getZ() < 8 || pos.getZ() > 12));
+        this.blocks.put(new BlockPos(1, 10, 10), Blocks.STONE_SLAB.defaultBlockState());
+        this.blocks.put(new BlockPos(2, 10, 10), Blocks.STONE_SLAB.defaultBlockState().setValue(SlabBlock.TYPE, SlabType.TOP));
+        this.hider.calculateBlue(this.world);
+        assertFalse(this.hidden(new BlockPos(2, 10, 10)));
+        assertTrue(this.hidden(new BlockPos(3, 10, 10)));
+    }
+
+    @Test
+    public void brokenBlockShowsWhatIsBehindIt() {
+        this.buildHole(Blocks.STONE.defaultBlockState());
+        assertTrue(this.hidden(new BlockPos(5, 12, 12)));
+        BlockPos hole = new BlockPos(0, 10, 10);
+        this.blocks.remove(hole);
+        List<BlockPos> through = new ArrayList<>();
+        new HlcySight(this.level, new HlcyRegion(0, 0, 0, MAX, MAX, MAX), state -> state.getOcclusionShape()).visibleThrough(hole, pos -> true, through::add);
+        assertTrue(through.contains(new BlockPos(5, 12, 12)));
+        assertTrue(through.contains(new BlockPos(7, 10, 10)));
+        assertFalse(through.contains(new BlockPos(8, 10, 10)));
+    }
+
     @Test
     public void playerIsHiddenOnlyWithFeetAndHead() {
-        this.buildRoom(2);
-        for (int x = 0; x < 2; x++) this.blocks.remove(new BlockPos(x, 11, 10));
-        this.hider.calculateBlue(this.world); // shows the row at y = 11, the room is too big for it
+        this.build(pos -> pos.getX() != 10 || pos.getZ() != 10 || pos.getY() < 10 || pos.getY() > 14);
+        BlockPos shown = new BlockPos(10, 11, 10);
+        this.hider.notifyBlocksDestroyed(this.world, shown, new ArrayList<>(List.of(shown)));
         ServerPlayer viewer = mock(ServerPlayer.class);
         when(viewer.getUUID()).thenReturn(UUID.randomUUID());
         assertTrue(this.hidden(new BlockPos(10, 10, 10)) && !this.hidden(new BlockPos(10, 11, 10)) && this.hidden(new BlockPos(10, 12, 10)));
