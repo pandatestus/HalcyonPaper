@@ -1,0 +1,85 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: pandatestus <hendrikrinas14@gmail.com>
+Date: Sat, 26 Dec 2026 23:25:44 +0100
+Subject: [PATCH] Less memory for block shapes
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+diff --git a/net/minecraft/world/level/block/state/BlockBehaviour.java b/net/minecraft/world/level/block/state/BlockBehaviour.java
+index 0ebc0d2c62ba95a68055b575e55997e2ed2d3437..a1a61fc9420236a61f33580f0902a516cc160668 100644
+--- a/net/minecraft/world/level/block/state/BlockBehaviour.java
++++ b/net/minecraft/world/level/block/state/BlockBehaviour.java
+@@ -813,9 +813,9 @@ public abstract class BlockBehaviour implements FeatureElement {
+                 this.emptyCollisionShape = collisionShape.isEmpty();
+                 this.emptyConstantCollisionShape = this.constantCollisionShape != null && this.constantCollisionShape.isEmpty();
+                 // init caches
+-                initCaches(collisionShape, true);
++                initCaches(collisionShape, false); // Halcyon - less memory: faces on demand
+                 if (this.constantCollisionShape != null) {
+-                    initCaches(this.constantCollisionShape, true);
++                    initCaches(this.constantCollisionShape, false); // Halcyon - less memory
+                 }
+             } else {
+                 this.occludesFullBlock = false;
+@@ -825,14 +825,18 @@ public abstract class BlockBehaviour implements FeatureElement {
+             }
+ 
+             if (this.occlusionShape != null) {
+-                initCaches(this.occlusionShape, true);
++                initCaches(this.occlusionShape, false); // Halcyon - less memory
+             }
+             if (this.occlusionShapesByFace != null) {
+                 for (final VoxelShape shape : this.occlusionShapesByFace) {
+-                    initCaches(shape, true);
++                    initCaches(shape, false); // Halcyon - less memory
+                 }
+             }
+             // Paper end - optimise collisions
++            // Halcyon start - less memory
++            if (this.cache != null) this.cache.collisionShape.hlcyDropFaces();
++            this.occlusionShape.hlcyDropFaces();
++            // Halcyon end - less memory
+         }
+ 
+         public Block getBlock() {
+diff --git a/net/minecraft/world/phys/shapes/VoxelShape.java b/net/minecraft/world/phys/shapes/VoxelShape.java
+index 08992f072a05e3b3f192459ba433cd70f6b9dd73..45587f21822f0c886d2814c6e9f0a0b7c54a34b5 100644
+--- a/net/minecraft/world/phys/shapes/VoxelShape.java
++++ b/net/minecraft/world/phys/shapes/VoxelShape.java
+@@ -135,6 +135,13 @@ public abstract class VoxelShape implements ca.spottedleaf.moonrise.patches.coll
+ 
+     private VoxelShape[] faceShapeClampedCache;
+ 
++    // Halcyon start - less memory: nearly all of the faces are never needed again, those that are come back on demand
++    public final void hlcyDropFaces() {
++        this.faces = null;
++        this.faceShapeClampedCache = null;
++    }
++    // Halcyon end - less memory
++
+     @Override
+     public final VoxelShape moonrise$getFaceShapeClamped(final Direction direction) {
+         if (this.isEmpty) {
+@@ -817,17 +824,18 @@ public abstract class VoxelShape implements ca.spottedleaf.moonrise.patches.coll
+ 
+     public VoxelShape getFaceShape(Direction side) {
+         if (!this.isEmpty() && this != Shapes.block()) {
+-            if (this.faces != null) {
+-                VoxelShape voxelShape = this.faces[side.ordinal()];
++            VoxelShape[] faces = this.faces; // Halcyon - less memory: another thread may drop them
++            if (faces != null) {
++                VoxelShape voxelShape = faces[side.ordinal()];
+                 if (voxelShape != null) {
+                     return voxelShape;
+                 }
+             } else {
+-                this.faces = new VoxelShape[6];
++                this.faces = faces = new VoxelShape[6];
+             }
+ 
+             VoxelShape voxelShape = this.calculateFace(side);
+-            this.faces[side.ordinal()] = voxelShape;
++            faces[side.ordinal()] = voxelShape;
+             return voxelShape;
+         } else {
+             return this;

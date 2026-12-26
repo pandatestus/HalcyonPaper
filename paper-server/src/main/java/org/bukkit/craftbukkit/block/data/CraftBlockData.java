@@ -554,14 +554,12 @@ public class CraftBlockData implements BlockData {
     private static Map<String, CraftBlockData> stringDataCache = new java.util.concurrent.ConcurrentHashMap<>();
 
     static {
-        // cache all of the default states at startup, will not cache ones with the custom states inside of the
-        // brackets in a different order, though
         reloadCache();
     }
 
     public static void reloadCache() {
         stringDataCache.clear();
-        Block.BLOCK_STATE_REGISTRY.forEach(blockData -> stringDataCache.put(blockData.toString(), blockData.createCraftBlockData()));
+        // Halcyon - less memory: filled on demand by newData
     }
     // Paper end - cache block data strings
 
