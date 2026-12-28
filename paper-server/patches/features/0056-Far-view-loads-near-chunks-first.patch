@@ -1,0 +1,29 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: pandatestus <hendrikrinas14@gmail.com>
+Date: Mon, 28 Dec 2026 19:39:16 +0100
+Subject: [PATCH] Far view loads near chunks first
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java b/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
+index c79dc349fa3edd5369865514266d20686987df12..ca3f613e3b80c8a044cf18d5051b3165df6e2561 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
+@@ -576,7 +576,7 @@ public final class RegionizedPlayerChunkLoader {
+         }
+ 
+         private double getMaxChunkLoadRate() {
+-            final double configRate = PlatformHooks.get().configPlayerMaxLoadRate();
++            final double configRate = this.farView.rate(PlatformHooks.get().configPlayerMaxLoadRate()); // Halcyon - far view
+ 
+             return configRate <= 0.0 || configRate > (double)MAX_RATE ? (double)MAX_RATE : Math.max(1.0, configRate);
+         }
+@@ -588,7 +588,7 @@ public final class RegionizedPlayerChunkLoader {
+         }
+ 
+         private double getMaxChunkSendRate() {
+-            final double configRate = PlatformHooks.get().configPlayerMaxSendRate();
++            final double configRate = this.farView.rate(PlatformHooks.get().configPlayerMaxSendRate()); // Halcyon - far view
+ 
+             return configRate <= 0.0 || configRate > (double)MAX_RATE ? (double)MAX_RATE : Math.max(1.0, configRate);
+         }

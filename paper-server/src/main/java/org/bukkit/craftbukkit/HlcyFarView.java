@@ -5,10 +5,12 @@ import ca.spottedleaf.moonrise.common.util.CoordinateUtils;
 import ca.spottedleaf.moonrise.common.util.MoonriseConstants;
 import ca.spottedleaf.moonrise.common.util.WorldUtil;
 import ca.spottedleaf.moonrise.patches.chunk_system.level.ChunkSystemServerLevel;
+import ca.spottedleaf.moonrise.patches.chunk_system.player.ChunkSystemServerPlayer;
 import ca.spottedleaf.moonrise.patches.chunk_system.util.ParallelSearchRadiusIteration;
 import ca.spottedleaf.moonrise.patches.starlight.light.SWMRNibbleArray;
 import ca.spottedleaf.moonrise.patches.starlight.light.StarLightEngine;
 import ca.spottedleaf.moonrise.patches.starlight.storage.StarlightSectionData;
+import ca.spottedleaf.moonrise.patches.starlight.util.SaveUtil;
 import com.mojang.logging.LogUtils;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
@@ -18,6 +20,7 @@ import it.unimi.dsi.fastutil.longs.LongIterator;
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import it.unimi.dsi.fastutil.objects.ObjectIterator;
 import java.util.EnumMap;
+import java.util.HashMap;
 import java.util.Map;
 import java.util.Queue;
 import java.util.concurrent.ConcurrentLinkedQueue;
@@ -60,11 +63,14 @@ public final class HlcyFarView {
     // in real time, areas can run with thousands of ticks per second; a bit less than a tick at 20 TPS
     private static final long ROUND_NANOS = TimeUnit.MILLISECONDS.toNanos(40);
     private static final long RECHECK_NANOS = TimeUnit.SECONDS.toNanos(5);
+    private static final long NEAR_NANOS = TimeUnit.SECONDS.toNanos(2);
     private static final int CHUNKS_AT_ONCE = 128;
     private static final int UNANSWERED = 384; // chunks the client may be behind, so that slow connections do not lag
     private static final long ANSWER_NANOS = TimeUnit.SECONDS.toNanos(1);
     private static final int LOADS_PER_ROUND = 3; // may have to generate terrain
     private static final int LOADS_AT_ONCE = 16;
+
+    private static final String[] LIGHT = {"BlockLight", "SkyLight"};
 
     private static final int NOT_SENT = -1;
     private static final int OUTDATED = -2;
@@ -90,6 +96,7 @@ public final class HlcyFarView {
     private int nextOutdated; // comes after that, as the client still shows the old ones
     private long nextRound;
     private long nextRecheck;
+    private long lastNear; // when the normal view distance last sent a chunk or moved
 
     private int total; // chunks sent, also the id of the ping after them
     private int pinged;
@@ -126,8 +133,14 @@ public final class HlcyFarView {
         return this.enabled ? Math.max(near, Math.min(DISTANCE, client < 0 ? DISTANCE : client)) : near;
     }
 
+    /** How many chunks per second the normal view distance may load or send: no limit, as everything further away waits for them. */
+    public double rate(double configured) {
+        return this.enabled ? -1 : configured;
+    }
+
     /** Before the chunks of the normal view distance are updated. */
     public void center(int x, int z, int near, int far) {
+        this.lastNear = System.nanoTime();
         this.centerX = x;
         this.centerZ = z;
         this.near = near;
@@ -163,6 +176,7 @@ public final class HlcyFarView {
 
     /** The normal view distance has sent the chunk, which replaces the one from here. */
     public void replaced(int x, int z) {
+        this.lastNear = System.nanoTime();
         this.sent.remove(CoordinateUtils.getChunkKey(x, z));
     }
 
@@ -190,10 +204,12 @@ public final class HlcyFarView {
 
         long[] around = ParallelSearchRadiusIteration.getSearchIteration(this.far + 1);
         while (this.hasRoom() && this.next < around.length) {
-            long chunk = this.around(around[this.next++]);
+            long chunk = this.around(around[this.next]);
+            if (this.comesSoon(chunk, time)) break; // chunks that are not connected with the player flicker
+            this.next++;
             if (this.sent.get(chunk) == NOT_SENT) this.request(chunk);
         }
-        while (this.hasRoom() && this.nextOutdated < around.length) {
+        while (this.next == around.length && this.hasRoom() && this.nextOutdated < around.length) {
             long chunk = this.around(around[this.nextOutdated++]);
             if (this.isOutdated(chunk)) this.request(chunk);
         }
@@ -203,6 +219,12 @@ public final class HlcyFarView {
         } else if (time - this.nextRecheck >= 0) {
             this.nextOutdated = 0;
         }
+    }
+
+    /** The client has nothing at this place yet, but the normal view distance is about to send it. */
+    private boolean comesSoon(long chunk, long time) {
+        return time - this.lastNear < NEAR_NANOS && this.inRange(chunk, this.near) && this.sent.get(chunk) == NOT_SENT
+            && !((ChunkSystemServerPlayer) this.player).moonrise$getChunkLoader().getSentChunksRaw().contains(chunk);
     }
 
     private boolean hasRoom() {
@@ -320,8 +342,18 @@ public final class HlcyFarView {
 
     /** Null if the chunk is not finished or has no light. */
     private Data read(CompoundTag tag, ChunkPos pos) {
-        SerializableChunkData chunk = SerializableChunkData.parse(this.level, this.level.registryAccess(), this.level.chunkSource.chunkMap.upgradeChunkTag(tag, pos));
-        if (chunk == null || !chunk.lightCorrect() || chunk.chunkStatus() != ChunkStatus.FULL) return null;
+        if (!tag.contains("isLightOn") || !tag.contains(SaveUtil.STARLIGHT_VERSION_TAG)) return null;
+        // upgrading takes away the light of older versions, but it is good enough from afar: to renew it, every chunk would have to be loaded
+        Map<Integer, CompoundTag> light = new HashMap<>();
+        tag.getListOrEmpty("sections").compoundStream().forEach(section -> {
+            CompoundTag old = new CompoundTag();
+            for (String key : LIGHT) if (section.contains(key)) old.put(key, section.get(key));
+            light.put(section.getIntOr("Y", 0), old);
+        });
+        tag = this.level.chunkSource.chunkMap.upgradeChunkTag(tag, pos);
+        tag.getListOrEmpty("sections").compoundStream().forEach(section -> section.merge(light.getOrDefault(section.getIntOr("Y", 0), new CompoundTag())));
+        SerializableChunkData chunk = SerializableChunkData.parse(this.level, this.level.registryAccess(), tag);
+        if (chunk == null || chunk.chunkStatus() != ChunkStatus.FULL) return null;
 
         LevelChunkSection[] sections = new LevelChunkSection[this.level.getSectionsCount()];
         SWMRNibbleArray[] sky = StarLightEngine.getFilledEmptyLight(this.level);
