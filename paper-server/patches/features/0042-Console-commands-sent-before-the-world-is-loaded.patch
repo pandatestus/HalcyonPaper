@@ -1,0 +1,20 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: pandatestus <hendrikrinas14@gmail.com>
+Date: Mon, 28 Dec 2026 20:09:44 +0100
+Subject: [PATCH] Console commands sent before the world is loaded
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+diff --git a/net/minecraft/server/dedicated/DedicatedServer.java b/net/minecraft/server/dedicated/DedicatedServer.java
+index 5baa2e22cb5e8573231ff160e10602acf395827a..a312faa8ff4e58966c76bef6b03586d0360cc7ad 100644
+--- a/net/minecraft/server/dedicated/DedicatedServer.java
++++ b/net/minecraft/server/dedicated/DedicatedServer.java
+@@ -568,7 +568,7 @@ public class DedicatedServer extends MinecraftServer implements ServerInterface
+             org.bukkit.event.server.ServerCommandEvent event = new org.bukkit.event.server.ServerCommandEvent(this.console, input.msg);
+             this.server.getPluginManager().callEvent(event);
+             if (event.isCancelled()) continue;
+-            input = new ConsoleInput(event.getCommand(), input.source);
++            input = new ConsoleInput(event.getCommand(), input.source.getLevel() == null ? this.createCommandSourceStack() : input.source); // Halcyon - typed before the world was loaded
+             // CraftBukkit end
+             this.getCommands().performPrefixedCommand(input.source, input.msg);
+         }
