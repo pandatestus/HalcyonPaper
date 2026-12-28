@@ -1395,7 +1395,7 @@ public class CraftEventFactory {
 
     public static BlockRedstoneEvent callRedstoneChange(Level world, BlockPos pos, int oldCurrent, int newCurrent) {
         BlockRedstoneEvent event = new BlockRedstoneEvent(CraftBlock.at(world, pos), oldCurrent, newCurrent);
-        world.getCraftServer().getPluginManager().callEvent(event);
+        if (org.bukkit.craftbukkit.HlcyStoplag.listeners(BlockRedstoneEvent.getHandlerList(), pos.getX(), pos.getY(), pos.getZ()).length > 0) world.getCraftServer().getPluginManager().callEvent(event); // Halcyon - only if there is somebody to ask
         return event;
     }
 

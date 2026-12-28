@@ -384,6 +384,22 @@ public final class CraftMagicNumbers implements UnsafeValues {
         return pdf.getAPIVersion() == null;
     }
 
+    // Halcyon start - most classes of a plugin name nothing that gets rewritten, reading and writing them again takes longer than looking
+    private static final byte[][] HLCY_REWRITTEN = Stream.of("org/bukkit", "org/spigotmc", "com/destroystokyo", "com.mysql.jdbc.Driver", "java/lang/Enum", "java/util/EnumSet", "java/util/EnumMap",
+        "com/google/common/base/Enums", "com/google/common/collect/Maps", "com/google/common/collect/Sets").map(name -> name.getBytes(StandardCharsets.US_ASCII)).toArray(byte[][]::new);
+
+    /** Whether the class contains any name that {@link Commodore} replaces. Whoever adds one there outside of these packages has to add it here. */
+    static boolean hlcyNeedsRewrite(byte[] clazz) {
+        for (int i = 0; i < clazz.length; i++) {
+            if (clazz[i] != 'o' && clazz[i] != 'c' && clazz[i] != 'j') continue;
+            for (byte[] name : HLCY_REWRITTEN) {
+                if (i + name.length <= clazz.length && clazz[i + 4] == name[4] && java.util.Arrays.equals(clazz, i, i + name.length, name, 0, name.length)) return true;
+            }
+        }
+        return false;
+    }
+    // Halcyon end
+
     @Override
     public byte[] processClass(PluginDescriptionFile pdf, String path, byte[] clazz) {
         // Paper start
@@ -392,6 +408,7 @@ public final class CraftMagicNumbers implements UnsafeValues {
             return io.papermc.paper.pluginremap.reflect.ReflectionRemapper.processClass(clazz);
         }
         // Paper end
+        if (io.papermc.paper.util.MappingEnvironment.DISABLE_PLUGIN_REMAPPING && !hlcyNeedsRewrite(clazz)) return clazz; // Halcyon
         try {
             clazz = this.commodore.convert(clazz, pdf.getName(), ApiVersion.getOrCreateVersion(pdf.getAPIVersion()), ((CraftServer) Bukkit.getServer()).activeCompatibilities);
         } catch (Exception ex) {

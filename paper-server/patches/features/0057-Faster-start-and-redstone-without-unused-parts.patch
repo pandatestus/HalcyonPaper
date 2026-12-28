@@ -1,0 +1,837 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: pandatestus <hendrikrinas14@gmail.com>
+Date: Mon, 28 Dec 2026 19:39:16 +0100
+Subject: [PATCH] Faster start and redstone without unused parts
+
+No world generation, structures, advancements, recipes and their commands. Comparators, droppers, crafters and torches look less up, the own redstone calculation also runs while blocks are recorded.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+diff --git a/net/minecraft/commands/Commands.java b/net/minecraft/commands/Commands.java
+index ba8257949dabe4ae9bef5f8149061a73153eea70..4ed9423e6a9b8fe77c03e8d1545c30325ff3dc5f 100644
+--- a/net/minecraft/commands/Commands.java
++++ b/net/minecraft/commands/Commands.java
+@@ -182,7 +182,6 @@ public class Commands {
+     }
+     public Commands(Commands.CommandSelection selection, CommandBuildContext context, final boolean modern) {
+     // Paper end - Brigadier API - modern minecraft overloads that do not use redirects but are copies instead
+-        AdvancementCommands.register(this.dispatcher);
+         AttributeCommand.register(this.dispatcher, context);
+         ExecuteCommand.register(this.dispatcher, context);
+         BossBarCommands.register(this.dispatcher, context);
+@@ -190,8 +189,6 @@ public class Commands {
+         CloneCommands.register(this.dispatcher, context);
+         DamageCommand.register(this.dispatcher, context);
+         DataCommands.register(this.dispatcher);
+-        DataPackCommand.register(this.dispatcher, context);
+-        DebugCommand.register(this.dispatcher);
+         DefaultGameModeCommands.register(this.dispatcher);
+         DialogCommand.register(this.dispatcher, context);
+         DifficultyCommand.register(this.dispatcher);
+@@ -202,7 +199,6 @@ public class Commands {
+         FillCommand.register(this.dispatcher, context);
+         FillBiomeCommand.register(this.dispatcher, context);
+         ForceLoadCommand.register(this.dispatcher);
+-        FunctionCommand.register(this.dispatcher);
+         GameModeCommand.register(this.dispatcher);
+         GameRuleCommand.register(this.dispatcher, context);
+         GiveCommand.register(this.dispatcher, context);
+@@ -211,20 +207,15 @@ public class Commands {
+         KickCommand.register(this.dispatcher);
+         KillCommand.register(this.dispatcher);
+         ListPlayersCommand.register(this.dispatcher);
+-        LocateCommand.register(this.dispatcher, context);
+         LootCommand.register(this.dispatcher, context);
+         MsgCommand.register(this.dispatcher);
+         ParticleCommand.register(this.dispatcher, context);
+-        PlaceCommand.register(this.dispatcher);
+         PlaySoundCommand.register(this.dispatcher);
+         RandomCommand.register(this.dispatcher);
+         ReloadCommand.register(this.dispatcher);
+-        RecipeCommand.register(this.dispatcher);
+-        ReturnCommand.register(this.dispatcher);
+         RideCommand.register(this.dispatcher);
+         RotateCommand.register(this.dispatcher);
+         SayCommand.register(this.dispatcher);
+-        ScheduleCommand.register(this.dispatcher);
+         ScoreboardCommand.register(this.dispatcher, context);
+         SeedCommand.register(this.dispatcher, selection != Commands.CommandSelection.INTEGRATED);
+         VersionCommand.register(this.dispatcher, selection != Commands.CommandSelection.INTEGRATED);
+@@ -240,7 +231,6 @@ public class Commands {
+         TeamMsgCommand.register(this.dispatcher);
+         TeleportCommand.register(this.dispatcher);
+         TellRawCommand.register(this.dispatcher, context);
+-        TestCommand.register(this.dispatcher, context);
+         TickCommand.register(this.dispatcher);
+         net.minecraft.server.commands.AreaTickCommand.register(this.dispatcher); // Halcyon - area tick rates
+         TimeCommand.register(this.dispatcher);
+@@ -249,10 +239,6 @@ public class Commands {
+         WaypointCommand.register(this.dispatcher, context);
+         WeatherCommand.register(this.dispatcher);
+         WorldBorderCommand.register(this.dispatcher);
+-        if (JvmProfiler.INSTANCE.isAvailable()) {
+-            JfrCommand.register(this.dispatcher);
+-        }
+-
+         if (SharedConstants.IS_RUNNING_IN_IDE) {
+             RaidCommand.register(this.dispatcher, context);
+             DebugPathCommand.register(this.dispatcher);
+@@ -273,7 +259,6 @@ public class Commands {
+             OpCommand.register(this.dispatcher);
+             PardonCommand.register(this.dispatcher);
+             PardonIpCommand.register(this.dispatcher);
+-            PerfCommand.register(this.dispatcher);
+             SaveAllCommand.register(this.dispatcher);
+             SaveOffCommand.register(this.dispatcher);
+             SaveOnCommand.register(this.dispatcher);
+diff --git a/net/minecraft/resources/RegistryDataLoader.java b/net/minecraft/resources/RegistryDataLoader.java
+index faddbc35c2d280b3083c3a8be2664117e1cf66d5..5222c005859a7f950c26d97c7de2702e81e98c3c 100644
+--- a/net/minecraft/resources/RegistryDataLoader.java
++++ b/net/minecraft/resources/RegistryDataLoader.java
+@@ -91,7 +91,7 @@ public class RegistryDataLoader {
+     });
+     public static final List<RegistryDataLoader.RegistryData<?>> WORLDGEN_REGISTRIES = List.of(
+         new RegistryDataLoader.RegistryData<>(Registries.DIMENSION_TYPE, DimensionType.DIRECT_CODEC),
+-        new RegistryDataLoader.RegistryData<>(Registries.BIOME, Biome.DIRECT_CODEC),
++        new RegistryDataLoader.RegistryData<>(Registries.BIOME, Biome.SERVER_CODEC),
+         new RegistryDataLoader.RegistryData<>(Registries.CHAT_TYPE, ChatType.DIRECT_CODEC),
+         new RegistryDataLoader.RegistryData<>(Registries.CONFIGURED_CARVER, ConfiguredWorldCarver.DIRECT_CODEC),
+         new RegistryDataLoader.RegistryData<>(Registries.CONFIGURED_FEATURE, ConfiguredFeature.DIRECT_CODEC),
+diff --git a/net/minecraft/server/Bootstrap.java b/net/minecraft/server/Bootstrap.java
+index 83bc2f6b7774c8753a15dbeb00f0c9103713fd1b..cd81f9090645a84155c00cac0b7144f4e53a1456 100644
+--- a/net/minecraft/server/Bootstrap.java
++++ b/net/minecraft/server/Bootstrap.java
+@@ -64,76 +64,6 @@ public class Bootstrap {
+                     wrapStreams();
+                     bootstrapDuration.set(Duration.between(instant, Instant.now()).toMillis());
+                 }
+-                // CraftBukkit start
+-                // TODO Check what of this is needed, maybe report it to Mojira. if deemed relevant, move to the respective classes
+-                //  Used in CraftLegacy
+-                for (int i = 0; i <= 15; i++) {
+-                    net.minecraft.util.datafix.fixes.BlockStateData.register(
+-                        1008 + i,
+-                        new com.mojang.serialization.Dynamic<>(com.mojang.serialization.JavaOps.INSTANCE, java.util.Map.of(
+-                            "Name", "minecraft:oak_sign",
+-                            "Properties", java.util.Map.of("rotation", String.valueOf(i))
+-                        )).convert(net.minecraft.nbt.NbtOps.INSTANCE),
+-                        new com.mojang.serialization.Dynamic<>(com.mojang.serialization.JavaOps.INSTANCE, java.util.Map.of(
+-                            "Name", "minecraft:standing_sign",
+-                            "Properties", java.util.Map.of("rotation", String.valueOf(i))
+-                        )).convert(net.minecraft.nbt.NbtOps.INSTANCE)
+-                    );
+-                }
+-
+-                net.minecraft.util.datafix.fixes.BlockStateData.register(1440,
+-                    new com.mojang.serialization.Dynamic<>(com.mojang.serialization.JavaOps.INSTANCE, java.util.Map.of(
+-                        "Name", "minecraft:portal",
+-                        "Properties", java.util.Map.of("axis", "x")
+-                    )).convert(net.minecraft.nbt.NbtOps.INSTANCE),
+-                    new com.mojang.serialization.Dynamic<>(com.mojang.serialization.JavaOps.INSTANCE, java.util.Map.of(
+-                        "Name", "minecraft:portal",
+-                        "Properties", java.util.Map.of("axis", "x")
+-                    )).convert(net.minecraft.nbt.NbtOps.INSTANCE)
+-                );
+-
+-                net.minecraft.util.datafix.fixes.ItemIdFix.ITEM_NAMES.put(409, "minecraft:prismarine_shard");
+-                net.minecraft.util.datafix.fixes.ItemIdFix.ITEM_NAMES.put(410, "minecraft:prismarine_crystals");
+-                net.minecraft.util.datafix.fixes.ItemIdFix.ITEM_NAMES.put(411, "minecraft:rabbit");
+-                net.minecraft.util.datafix.fixes.ItemIdFix.ITEM_NAMES.put(412, "minecraft:cooked_rabbit");
+-                net.minecraft.util.datafix.fixes.ItemIdFix.ITEM_NAMES.put(413, "minecraft:rabbit_stew");
+-                net.minecraft.util.datafix.fixes.ItemIdFix.ITEM_NAMES.put(414, "minecraft:rabbit_foot");
+-                net.minecraft.util.datafix.fixes.ItemIdFix.ITEM_NAMES.put(415, "minecraft:rabbit_hide");
+-                net.minecraft.util.datafix.fixes.ItemIdFix.ITEM_NAMES.put(416, "minecraft:armor_stand");
+-
+-                net.minecraft.util.datafix.fixes.ItemIdFix.ITEM_NAMES.put(423, "minecraft:mutton");
+-                net.minecraft.util.datafix.fixes.ItemIdFix.ITEM_NAMES.put(424, "minecraft:cooked_mutton");
+-                net.minecraft.util.datafix.fixes.ItemIdFix.ITEM_NAMES.put(425, "minecraft:banner");
+-                net.minecraft.util.datafix.fixes.ItemIdFix.ITEM_NAMES.put(426, "minecraft:end_crystal");
+-                net.minecraft.util.datafix.fixes.ItemIdFix.ITEM_NAMES.put(427, "minecraft:spruce_door");
+-                net.minecraft.util.datafix.fixes.ItemIdFix.ITEM_NAMES.put(428, "minecraft:birch_door");
+-                net.minecraft.util.datafix.fixes.ItemIdFix.ITEM_NAMES.put(429, "minecraft:jungle_door");
+-                net.minecraft.util.datafix.fixes.ItemIdFix.ITEM_NAMES.put(430, "minecraft:acacia_door");
+-                net.minecraft.util.datafix.fixes.ItemIdFix.ITEM_NAMES.put(431, "minecraft:dark_oak_door");
+-                net.minecraft.util.datafix.fixes.ItemIdFix.ITEM_NAMES.put(432, "minecraft:chorus_fruit");
+-                net.minecraft.util.datafix.fixes.ItemIdFix.ITEM_NAMES.put(433, "minecraft:chorus_fruit_popped");
+-                net.minecraft.util.datafix.fixes.ItemIdFix.ITEM_NAMES.put(434, "minecraft:beetroot");
+-                net.minecraft.util.datafix.fixes.ItemIdFix.ITEM_NAMES.put(435, "minecraft:beetroot_seeds");
+-                net.minecraft.util.datafix.fixes.ItemIdFix.ITEM_NAMES.put(436, "minecraft:beetroot_soup");
+-                net.minecraft.util.datafix.fixes.ItemIdFix.ITEM_NAMES.put(437, "minecraft:dragon_breath");
+-                net.minecraft.util.datafix.fixes.ItemIdFix.ITEM_NAMES.put(438, "minecraft:splash_potion");
+-                net.minecraft.util.datafix.fixes.ItemIdFix.ITEM_NAMES.put(439, "minecraft:spectral_arrow");
+-                net.minecraft.util.datafix.fixes.ItemIdFix.ITEM_NAMES.put(440, "minecraft:tipped_arrow");
+-                net.minecraft.util.datafix.fixes.ItemIdFix.ITEM_NAMES.put(441, "minecraft:lingering_potion");
+-                net.minecraft.util.datafix.fixes.ItemIdFix.ITEM_NAMES.put(442, "minecraft:shield");
+-                net.minecraft.util.datafix.fixes.ItemIdFix.ITEM_NAMES.put(443, "minecraft:elytra");
+-                net.minecraft.util.datafix.fixes.ItemIdFix.ITEM_NAMES.put(444, "minecraft:spruce_boat");
+-                net.minecraft.util.datafix.fixes.ItemIdFix.ITEM_NAMES.put(445, "minecraft:birch_boat");
+-                net.minecraft.util.datafix.fixes.ItemIdFix.ITEM_NAMES.put(446, "minecraft:jungle_boat");
+-                net.minecraft.util.datafix.fixes.ItemIdFix.ITEM_NAMES.put(447, "minecraft:acacia_boat");
+-                net.minecraft.util.datafix.fixes.ItemIdFix.ITEM_NAMES.put(448, "minecraft:dark_oak_boat");
+-                net.minecraft.util.datafix.fixes.ItemIdFix.ITEM_NAMES.put(449, "minecraft:totem_of_undying");
+-                net.minecraft.util.datafix.fixes.ItemIdFix.ITEM_NAMES.put(450, "minecraft:shulker_shell");
+-                net.minecraft.util.datafix.fixes.ItemIdFix.ITEM_NAMES.put(452, "minecraft:iron_nugget");
+-                net.minecraft.util.datafix.fixes.ItemIdFix.ITEM_NAMES.put(453, "minecraft:knowledge_book");
+-
+-                net.minecraft.util.datafix.fixes.ItemSpawnEggFix.ID_TO_ENTITY[23] = "Arrow";
+-                // CraftBukkit end
+             }
+         }
+     }
+diff --git a/net/minecraft/server/Main.java b/net/minecraft/server/Main.java
+index 497cc2d5197c2dc840ea8dedb6f857bb1abe5405..95e6f50b2bacd758437d942b49ccf762c4a0be68 100644
+--- a/net/minecraft/server/Main.java
++++ b/net/minecraft/server/Main.java
+@@ -104,22 +104,19 @@ public class Main {
+                 writePidFile(path);
+             }
+ 
+-            // Paper start - Perf: Run CrashReport preload asynchronously
+-            // The actual result is discarded/irrelevant, but hardware and software info is memoized
+-            Thread.ofPlatform().daemon().name("CrashReport preload thread").start(CrashReport::preload);
+-            // Paper end - Perf: Run CrashReport preload asynchronously
+             if (optionSet.has("jfrProfile")) { // CraftBukkit
+                 JvmProfiler.INSTANCE.start(Environment.SERVER);
+             }
+ 
+             io.papermc.paper.plugin.PluginInitializerManager.load(optionSet); // Paper
++            net.minecraft.SharedConstants.CHECK_DATA_FIXER_SCHEMA = false; // Halcyon - otherwise bootstrap builds it on this thread
++            Thread.ofPlatform().daemon().name("DataFixers init thread").start(net.minecraft.util.datafix.DataFixers::getDataFixer);
+             Bootstrap.bootStrap();
+             Bootstrap.validate();
+             // Paper start - Perf: Init DataConverter asynchronously
+             // Init for both of these are fairly expensive class-loading wise. Both are called again below/in MinecraftServer.spin,
+             // so failure during class init will become visible there.
+             Thread.ofPlatform().daemon().name("DataConverter MCTypeRegistry init thread").start(ca.spottedleaf.dataconverter.minecraft.datatypes.MCTypeRegistry::init);
+-            Thread.ofPlatform().daemon().name("DataFixers init thread").start(net.minecraft.util.datafix.DataFixers::getDataFixer);
+             // Paper end - Perf: Init DataConverter asynchronously
+             Util.startTimerHackThread();
+             Path path1 = Paths.get("server.properties");
+@@ -240,25 +237,6 @@ public class Main {
+             }
+ 
+             PackRepository packRepository = ServerPacksSource.createPackRepository(levelStorageAccess);
+-            // CraftBukkit start
+-            File bukkitDataPackFolder = new File(levelStorageAccess.getLevelPath(net.minecraft.world.level.storage.LevelResource.DATAPACK_DIR).toFile(), "bukkit");
+-            if (!bukkitDataPackFolder.exists()) {
+-                bukkitDataPackFolder.mkdirs();
+-            }
+-            File mcMeta = new File(bukkitDataPackFolder, "pack.mcmeta");
+-            try {
+-                com.google.common.io.Files.asCharSink(mcMeta, java.nio.charset.StandardCharsets.UTF_8).write("""
+-                    {
+-                        "pack": {
+-                            "description": "Data pack for resources provided by Bukkit plugins",
+-                            "pack_format": %d
+-                        }
+-                    }
+-                    """.formatted(SharedConstants.getCurrentVersion().packVersion(net.minecraft.server.packs.PackType.SERVER_DATA))
+-                );
+-            } catch (java.io.IOException ex) {
+-                throw new RuntimeException("Could not initialize Bukkit datapack", ex);
+-            }
+             java.util.concurrent.atomic.AtomicReference<WorldLoader.DataLoadContext> worldLoader = new java.util.concurrent.atomic.AtomicReference<>();
+             // CraftBukkit end
+ 
+diff --git a/net/minecraft/server/dedicated/DedicatedServer.java b/net/minecraft/server/dedicated/DedicatedServer.java
+index c8b42d9c973a2d19b8ec76cc3d3936091575fbc7..6bbbd3d803354cdda9dcc8c1d12b8a3bbc6dafe1 100644
+--- a/net/minecraft/server/dedicated/DedicatedServer.java
++++ b/net/minecraft/server/dedicated/DedicatedServer.java
+@@ -182,8 +182,6 @@ public class DedicatedServer extends MinecraftServer implements ServerInterface
+         thread.start(); // Paper - Enhance console tab completions for brigadier commands; start console thread after MinecraftServer.console & PaperConfig are initialized
+         io.papermc.paper.command.PaperCommands.registerCommands(this); // Paper - setup /paper command
+         this.server.spark.registerCommandBeforePlugins(this.server); // Paper - spark
+-        com.destroystokyo.paper.Metrics.PaperMetrics.startMetrics(); // Paper - start metrics
+-        com.destroystokyo.paper.VersionHistoryManager.INSTANCE.getClass(); // Paper - load version history now
+ 
+         this.setPvpAllowed(properties.pvp);
+         this.setFlightAllowed(properties.allowFlight);
+diff --git a/net/minecraft/server/dedicated/DedicatedServerProperties.java b/net/minecraft/server/dedicated/DedicatedServerProperties.java
+index 4a01088da91fc6d620cb804a9ab6d6eb1630b473..d9e54d0ce6171bb439320fdc8b477da032ce37cf 100644
+--- a/net/minecraft/server/dedicated/DedicatedServerProperties.java
++++ b/net/minecraft/server/dedicated/DedicatedServerProperties.java
+@@ -5,7 +5,6 @@ import com.google.common.base.Strings;
+ import com.google.gson.JsonElement;
+ import com.google.gson.JsonObject;
+ import com.mojang.logging.LogUtils;
+-import com.mojang.serialization.Dynamic;
+ import com.mojang.serialization.JsonOps;
+ import java.nio.charset.StandardCharsets;
+ import java.nio.file.Path;
+@@ -18,14 +17,10 @@ import java.util.UUID;
+ import java.util.concurrent.TimeUnit;
+ import java.util.regex.Pattern;
+ import javax.annotation.Nullable;
+-import net.minecraft.core.Holder;
+ import net.minecraft.core.HolderLookup;
+ import net.minecraft.core.RegistryAccess;
+-import net.minecraft.core.registries.Registries;
+ import net.minecraft.network.chat.Component;
+ import net.minecraft.network.chat.ComponentSerialization;
+-import net.minecraft.resources.RegistryOps;
+-import net.minecraft.resources.ResourceKey;
+ import net.minecraft.resources.ResourceLocation;
+ import net.minecraft.server.MinecraftServer;
+ import net.minecraft.util.GsonHelper;
+@@ -35,11 +30,8 @@ import net.minecraft.world.Difficulty;
+ import net.minecraft.world.level.DataPackConfig;
+ import net.minecraft.world.level.GameType;
+ import net.minecraft.world.level.WorldDataConfiguration;
+-import net.minecraft.world.level.levelgen.FlatLevelSource;
+ import net.minecraft.world.level.levelgen.WorldDimensions;
+ import net.minecraft.world.level.levelgen.WorldOptions;
+-import net.minecraft.world.level.levelgen.flat.FlatLevelGeneratorSettings;
+-import net.minecraft.world.level.levelgen.presets.WorldPreset;
+ import net.minecraft.world.level.levelgen.presets.WorldPresets;
+ import org.slf4j.Logger;
+ 
+@@ -222,35 +214,24 @@ public class DedicatedServerProperties extends Settings<DedicatedServerPropertie
+     }
+ 
+     public record WorldDimensionData(JsonObject generatorSettings, String levelType) {
+-        private static final Map<String, ResourceKey<WorldPreset>> LEGACY_PRESET_NAMES = Map.of(
+-            "default", WorldPresets.NORMAL, "largebiomes", WorldPresets.LARGE_BIOMES
+-        );
++        // Halcyon start - no world presets: what vanilla would write into level.dat, so that every server can load the world
++        private static final String VANILLA = """
++            {"dimensions": {
++              "minecraft:overworld": {"type": "minecraft:overworld", "generator": {"type": "minecraft:noise", "settings": "minecraft:overworld", "biome_source": {"type": "minecraft:multi_noise", "preset": "minecraft:overworld"}}},
++              "minecraft:the_nether": {"type": "minecraft:the_nether", "generator": {"type": "minecraft:noise", "settings": "minecraft:nether", "biome_source": {"type": "minecraft:multi_noise", "preset": "minecraft:nether"}}},
++              "minecraft:the_end": {"type": "minecraft:the_end", "generator": {"type": "minecraft:noise", "settings": "minecraft:end", "biome_source": {"type": "minecraft:the_end"}}}
++            }}""";
+ 
+         public WorldDimensions create(HolderLookup.Provider registries) {
+-            HolderLookup<WorldPreset> holderLookup = registries.lookupOrThrow(Registries.WORLD_PRESET);
+-            Holder.Reference<WorldPreset> reference = holderLookup.get(WorldPresets.NORMAL)
+-                .or(() -> holderLookup.listElements().findAny())
+-                .orElseThrow(() -> new IllegalStateException("Invalid datapack contents: can't find default preset"));
+-            Holder<WorldPreset> holder = Optional.ofNullable(ResourceLocation.tryParse(this.levelType))
+-                .map(presetPath -> ResourceKey.create(Registries.WORLD_PRESET, presetPath))
+-                .or(() -> Optional.ofNullable(LEGACY_PRESET_NAMES.get(this.levelType)))
+-                .flatMap(holderLookup::get)
+-                .orElseGet(() -> {
+-                    DedicatedServerProperties.LOGGER.warn("Failed to parse level-type {}, defaulting to {}", this.levelType, reference.key().location());
+-                    return reference;
+-                });
+-            WorldDimensions worldDimensions = holder.value().createWorldDimensions();
+-            if (holder.is(WorldPresets.FLAT)) {
+-                RegistryOps<JsonElement> registryOps = registries.createSerializationContext(JsonOps.INSTANCE);
+-                Optional<FlatLevelGeneratorSettings> optional = FlatLevelGeneratorSettings.CODEC
+-                    .parse(new Dynamic<>(registryOps, this.generatorSettings()))
+-                    .resultOrPartial(DedicatedServerProperties.LOGGER::error);
+-                if (optional.isPresent()) {
+-                    return worldDimensions.replaceOverworldGenerator(registries, new FlatLevelSource(optional.get()));
+-                }
++            JsonObject json = GsonHelper.parse(VANILLA);
++            if (this.levelType.equals("flat") || this.levelType.equals("minecraft:flat")) {
++                JsonObject generator = json.getAsJsonObject("dimensions").getAsJsonObject("minecraft:overworld").getAsJsonObject("generator");
++                generator.remove("biome_source");
++                generator.addProperty("type", "minecraft:flat");
++                generator.add("settings", this.generatorSettings.has("layers") ? this.generatorSettings : GsonHelper.parse("{\"layers\": [], \"biome\": \"minecraft:the_void\"}"));
+             }
+-
+-            return worldDimensions;
++            return WorldDimensions.CODEC.codec().parse(registries.createSerializationContext(JsonOps.INSTANCE), json).getOrThrow();
+         }
++        // Halcyon end
+     }
+ }
+diff --git a/net/minecraft/server/level/HlcyRedstone.java b/net/minecraft/server/level/HlcyRedstone.java
+index 7b74aae01bb15378e7a3c0c17f76759333feb415..41619558973bd50d48a71d4b4bc076e4fb1fd3de 100644
+--- a/net/minecraft/server/level/HlcyRedstone.java
++++ b/net/minecraft/server/level/HlcyRedstone.java
+@@ -147,7 +147,7 @@ public final class HlcyRedstone {
+     // Whether the engine can do this area tick
+     boolean begin() {
+         ServerLevel level = this.level;
+-        if (level.captureBlockStates || level.captureTreeGeneration || level.populating || org.bukkit.craftbukkit.HlcyBlockRecorder.active || level.isDebug()
++        if (level.captureBlockStates || level.captureTreeGeneration || level.populating || level.isDebug()
+             || level.enabledFeatures().contains(net.minecraft.world.flag.FeatureFlags.REDSTONE_EXPERIMENTS)) return false;
+         io.papermc.paper.configuration.GlobalConfiguration.UnsupportedSettings unsupported = io.papermc.paper.configuration.GlobalConfiguration.get().unsupportedSettings;
+         this.allowsBreaking = unsupported.allowPermanentBlockBreakExploits;
+@@ -290,6 +290,7 @@ public final class HlcyRedstone {
+         ServerLevel level = this.level;
+         LevelChunk chunk = page.chunk;
+         if (section.hlcyUnwatch(index)) chunk.hlcyWakeHoppers(pos);
++        if (org.bukkit.craftbukkit.HlcyBlockRecorder.active && level.dimension() == Level.OVERWORLD) org.bukkit.craftbukkit.HlcyBlockRecorder.add(pos.asLong(), state);
+         chunk.hlcyUpdateHeightmaps(index & 15, pos.getY(), index >> 4 & 15, state);
+         if (onlyAir != section.hasOnlyAir()) {
+             level.getChunkSource().getLightEngine().updateSectionStatus(pos, !onlyAir);
+diff --git a/net/minecraft/server/level/VoidChunkGenerator.java b/net/minecraft/server/level/VoidChunkGenerator.java
+index 709322e1531b46b5441016accef0cdac4520b1d7..8e708aa48b19f26d20ee491d00468767b802d266 100644
+--- a/net/minecraft/server/level/VoidChunkGenerator.java
++++ b/net/minecraft/server/level/VoidChunkGenerator.java
+@@ -4,8 +4,40 @@ import net.minecraft.world.level.chunk.ChunkGenerator;
+ 
+ public class VoidChunkGenerator extends ChunkGenerator {
+ 
++    // Halcyon start - level.dat names generators that no longer exist here (noise, multi_noise, flat): keep what it says as it is and write it back unchanged
++    public static final com.mojang.serialization.Codec<ChunkGenerator> RAW_CODEC = com.mojang.serialization.Codec.PASSTHROUGH
++        .xmap(VoidChunkGenerator::new, generator -> ((VoidChunkGenerator) generator).raw);
++    private static final net.minecraft.world.level.biome.BiomeSource VOID_BIOME = new net.minecraft.world.level.biome.BiomeSource() {
++        @Override
++        protected com.mojang.serialization.MapCodec<? extends net.minecraft.world.level.biome.BiomeSource> codec() {
++            throw new UnsupportedOperationException();
++        }
++
++        @Override
++        protected java.util.stream.Stream<net.minecraft.core.Holder<net.minecraft.world.level.biome.Biome>> collectPossibleBiomes() {
++            return java.util.stream.Stream.of(this.getNoiseBiome(0, 0, 0, null));
++        }
++
++        @Override
++        public net.minecraft.core.Holder<net.minecraft.world.level.biome.Biome> getNoiseBiome(int x, int y, int z, net.minecraft.world.level.biome.Climate.Sampler sampler) {
++            return org.bukkit.craftbukkit.block.CraftBiome.bukkitToMinecraftHolder(org.bukkit.block.Biome.THE_VOID);
++        }
++    };
++    private final com.mojang.serialization.Dynamic<?> raw;
++
++    private VoidChunkGenerator(final com.mojang.serialization.Dynamic<?> raw) {
++        super(VOID_BIOME);
++        this.raw = raw;
++    }
++
++    public boolean isType(final String type) {
++        return this.raw != null && this.raw.get("type").asString("").equals("minecraft:" + type);
++    }
++    // Halcyon end
++
+     public VoidChunkGenerator(final net.minecraft.world.level.biome.BiomeSource biomeSource) {
+         super(biomeSource);
++        this.raw = null; // Halcyon
+     }
+ 
+     @Override
+diff --git a/net/minecraft/server/packs/repository/ServerPacksSource.java b/net/minecraft/server/packs/repository/ServerPacksSource.java
+index 3d482f3eed2d320477d5375a04ebdde22820a00f..fb81d996bd2657075448a82965c62d0c6676f30a 100644
+--- a/net/minecraft/server/packs/repository/ServerPacksSource.java
++++ b/net/minecraft/server/packs/repository/ServerPacksSource.java
+@@ -83,7 +83,7 @@ public class ServerPacksSource extends BuiltInPackSource {
+     }
+ 
+     public static PackRepository createPackRepository(Path folder, DirectoryValidator validator) {
+-        return new PackRepository(validator, new ServerPacksSource(validator), new FolderRepositorySource(folder, PackType.SERVER_DATA, PackSource.WORLD, validator)); // Paper - add validator
++        return new PackRepository(validator, new ServerPacksSource(validator)); // Paper - add validator
+     }
+ 
+     public static PackRepository createVanillaTrustedRepository() {
+diff --git a/net/minecraft/util/datafix/fixes/BlockStateData.java b/net/minecraft/util/datafix/fixes/BlockStateData.java
+index df50b629649fce25cc70328a2cb96aeb2cc5bc1a..d057630604bb9ca7e2f106d95219c40a13013210 100644
+--- a/net/minecraft/util/datafix/fixes/BlockStateData.java
++++ b/net/minecraft/util/datafix/fixes/BlockStateData.java
+@@ -9569,5 +9569,33 @@ public class BlockStateData {
+         bootstrapE();
+         bootstrapF();
+         finalizeMaps();
++        // CraftBukkit start
++        // TODO Check what of this is needed, maybe report it to Mojira. if deemed relevant, move to the respective classes
++        //  Used in CraftLegacy
++        for (int i = 0; i <= 15; i++) {
++            net.minecraft.util.datafix.fixes.BlockStateData.register(
++                1008 + i,
++                new com.mojang.serialization.Dynamic<>(com.mojang.serialization.JavaOps.INSTANCE, java.util.Map.of(
++                    "Name", "minecraft:oak_sign",
++                    "Properties", java.util.Map.of("rotation", String.valueOf(i))
++                )).convert(net.minecraft.nbt.NbtOps.INSTANCE),
++                new com.mojang.serialization.Dynamic<>(com.mojang.serialization.JavaOps.INSTANCE, java.util.Map.of(
++                    "Name", "minecraft:standing_sign",
++                    "Properties", java.util.Map.of("rotation", String.valueOf(i))
++                )).convert(net.minecraft.nbt.NbtOps.INSTANCE)
++            );
++        }
++
++        net.minecraft.util.datafix.fixes.BlockStateData.register(1440,
++            new com.mojang.serialization.Dynamic<>(com.mojang.serialization.JavaOps.INSTANCE, java.util.Map.of(
++                "Name", "minecraft:portal",
++                "Properties", java.util.Map.of("axis", "x")
++            )).convert(net.minecraft.nbt.NbtOps.INSTANCE),
++            new com.mojang.serialization.Dynamic<>(com.mojang.serialization.JavaOps.INSTANCE, java.util.Map.of(
++                "Name", "minecraft:portal",
++                "Properties", java.util.Map.of("axis", "x")
++            )).convert(net.minecraft.nbt.NbtOps.INSTANCE)
++        );
++        // CraftBukkit end
+     }
+ }
+diff --git a/net/minecraft/util/datafix/fixes/ItemIdFix.java b/net/minecraft/util/datafix/fixes/ItemIdFix.java
+index 5c96a9a63d542aeafed06ef30c7bedc57d5c2ade..b3fb0622f2d9c453a28c7ad00132175a30d1f0f8 100644
+--- a/net/minecraft/util/datafix/fixes/ItemIdFix.java
++++ b/net/minecraft/util/datafix/fixes/ItemIdFix.java
+@@ -15,6 +15,44 @@ import net.minecraft.util.datafix.schemas.NamespacedSchema;
+ 
+ public class ItemIdFix extends DataFix {
+     public static final Int2ObjectMap<String> ITEM_NAMES = DataFixUtils.make(new Int2ObjectOpenHashMap<>(), map -> {
++        map.put(409, "minecraft:prismarine_shard"); // CraftBukkit
++        map.put(410, "minecraft:prismarine_crystals"); // CraftBukkit
++        map.put(411, "minecraft:rabbit"); // CraftBukkit
++        map.put(412, "minecraft:cooked_rabbit"); // CraftBukkit
++        map.put(413, "minecraft:rabbit_stew"); // CraftBukkit
++        map.put(414, "minecraft:rabbit_foot"); // CraftBukkit
++        map.put(415, "minecraft:rabbit_hide"); // CraftBukkit
++        map.put(416, "minecraft:armor_stand"); // CraftBukkit
++        map.put(423, "minecraft:mutton"); // CraftBukkit
++        map.put(424, "minecraft:cooked_mutton"); // CraftBukkit
++        map.put(425, "minecraft:banner"); // CraftBukkit
++        map.put(426, "minecraft:end_crystal"); // CraftBukkit
++        map.put(427, "minecraft:spruce_door"); // CraftBukkit
++        map.put(428, "minecraft:birch_door"); // CraftBukkit
++        map.put(429, "minecraft:jungle_door"); // CraftBukkit
++        map.put(430, "minecraft:acacia_door"); // CraftBukkit
++        map.put(431, "minecraft:dark_oak_door"); // CraftBukkit
++        map.put(432, "minecraft:chorus_fruit"); // CraftBukkit
++        map.put(433, "minecraft:chorus_fruit_popped"); // CraftBukkit
++        map.put(434, "minecraft:beetroot"); // CraftBukkit
++        map.put(435, "minecraft:beetroot_seeds"); // CraftBukkit
++        map.put(436, "minecraft:beetroot_soup"); // CraftBukkit
++        map.put(437, "minecraft:dragon_breath"); // CraftBukkit
++        map.put(438, "minecraft:splash_potion"); // CraftBukkit
++        map.put(439, "minecraft:spectral_arrow"); // CraftBukkit
++        map.put(440, "minecraft:tipped_arrow"); // CraftBukkit
++        map.put(441, "minecraft:lingering_potion"); // CraftBukkit
++        map.put(442, "minecraft:shield"); // CraftBukkit
++        map.put(443, "minecraft:elytra"); // CraftBukkit
++        map.put(444, "minecraft:spruce_boat"); // CraftBukkit
++        map.put(445, "minecraft:birch_boat"); // CraftBukkit
++        map.put(446, "minecraft:jungle_boat"); // CraftBukkit
++        map.put(447, "minecraft:acacia_boat"); // CraftBukkit
++        map.put(448, "minecraft:dark_oak_boat"); // CraftBukkit
++        map.put(449, "minecraft:totem_of_undying"); // CraftBukkit
++        map.put(450, "minecraft:shulker_shell"); // CraftBukkit
++        map.put(452, "minecraft:iron_nugget"); // CraftBukkit
++        map.put(453, "minecraft:knowledge_book"); // CraftBukkit
+         map.put(1, "minecraft:stone");
+         map.put(2, "minecraft:grass");
+         map.put(3, "minecraft:dirt");
+diff --git a/net/minecraft/util/datafix/fixes/ItemSpawnEggFix.java b/net/minecraft/util/datafix/fixes/ItemSpawnEggFix.java
+index ed64870d33e62953fd8610d75695a28e23d57f9b..0e81b216d33928bec3e45d6015aebcfbe4b9a979 100644
+--- a/net/minecraft/util/datafix/fixes/ItemSpawnEggFix.java
++++ b/net/minecraft/util/datafix/fixes/ItemSpawnEggFix.java
+@@ -35,7 +35,7 @@ public class ItemSpawnEggFix extends DataFix {
+         array[20] = "PrimedTnt";
+         array[21] = "FallingSand";
+         array[22] = "FireworksRocketEntity";
+-        array[23] = "TippedArrow";
++        array[23] = "Arrow"; // CraftBukkit
+         array[24] = "SpectralArrow";
+         array[25] = "ShulkerBullet";
+         array[26] = "DragonFireball";
+diff --git a/net/minecraft/world/level/Level.java b/net/minecraft/world/level/Level.java
+index d4ba662fe51bb769f7ddfa69ac149a7f2cb71e34..2a774b87cc29cee3c27e21cb9bc8aa198de8b987 100644
+--- a/net/minecraft/world/level/Level.java
++++ b/net/minecraft/world/level/Level.java
+@@ -208,6 +208,7 @@ public abstract class Level implements LevelAccessor, UUIDLookup<Entity>, AutoCl
+     public static @Nullable BlockPos lastPhysicsProblem; // Spigot
+     private int tileTickPosition;
+     public final Map<ServerExplosion.CacheKey, Float> explosionDensityCache = new java.util.HashMap<>(); // Paper - Optimize explosions
++    public final it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap hlcyTorchToggles = new it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap(); // Halcyon - how often each place is in the list below
+     public java.util.ArrayDeque<net.minecraft.world.level.block.RedstoneTorchBlock.Toggle> redstoneUpdateInfos; // Paper - Faster redstone torch rapid clock removal; Move from Map in BlockRedstoneTorch to here
+ 
+     public CraftWorld getWorld() {
+diff --git a/net/minecraft/world/level/biome/Biome.java b/net/minecraft/world/level/biome/Biome.java
+index bad1a03167f7586e5279592adcb43350c9b528cd..4e2f236dcf8ac935510f5c555b25b01bbb14ba91 100644
+--- a/net/minecraft/world/level/biome/Biome.java
++++ b/net/minecraft/world/level/biome/Biome.java
+@@ -53,6 +53,15 @@ public final class Biome {
+                 (climateSettings, biomeSpecialEffects) -> new Biome(climateSettings, biomeSpecialEffects, BiomeGenerationSettings.EMPTY, MobSpawnSettings.EMPTY)
+             )
+     );
++    // Halcyon - everything the server uses except the world generation, whose features are not in the jar
++    public static final Codec<Biome> SERVER_CODEC = RecordCodecBuilder.create(
++        instance -> instance.group(
++                Biome.ClimateSettings.CODEC.forGetter(biome -> biome.climateSettings),
++                BiomeSpecialEffects.CODEC.fieldOf("effects").forGetter(biome -> biome.specialEffects),
++                MobSpawnSettings.CODEC.forGetter(biome -> biome.mobSettings)
++            )
++            .apply(instance, (climateSettings, effects, mobSettings) -> new Biome(climateSettings, effects, BiomeGenerationSettings.EMPTY, mobSettings))
++    );
+     public static final Codec<Holder<Biome>> CODEC = RegistryFileCodec.create(Registries.BIOME, DIRECT_CODEC);
+     public static final Codec<HolderSet<Biome>> LIST_CODEC = RegistryCodecs.homogeneousList(Registries.BIOME, DIRECT_CODEC);
+     private static final PerlinSimplexNoise TEMPERATURE_NOISE = new PerlinSimplexNoise(new WorldgenRandom(new LegacyRandomSource(1234L)), ImmutableList.of(0));
+diff --git a/net/minecraft/world/level/block/ComparatorBlock.java b/net/minecraft/world/level/block/ComparatorBlock.java
+index afecf6bb6152b4d9dfee4cd8c5b1d798cbf723b3..0fdb1f936df71f1829d750d164ae06c4b076eee6 100644
+--- a/net/minecraft/world/level/block/ComparatorBlock.java
++++ b/net/minecraft/world/level/block/ComparatorBlock.java
+@@ -96,13 +96,14 @@ public class ComparatorBlock extends DiodeBlock implements EntityBlock {
+ 
+     @Override
+     protected int getInputSignal(Level level, BlockPos pos, BlockState state) {
+-        int i = super.getInputSignal(level, pos, state);
+         Direction direction = state.getValue(FACING);
+         BlockPos blockPos = pos.relative(direction);
+         BlockState blockState = level.getBlockState(blockPos);
+         if (blockState.hasAnalogOutputSignal()) {
+-            i = blockState.getAnalogOutputSignal(level, blockPos);
+-        } else if (i < 15 && blockState.isRedstoneConductor(level, blockPos)) {
++            return blockState.getAnalogOutputSignal(level, blockPos); // Halcyon - first, then nobody needs the redstone signal
++        }
++        int i = super.getInputSignal(level, pos, state);
++        if (i < 15 && blockState.isRedstoneConductor(level, blockPos)) {
+             blockPos = blockPos.relative(direction);
+             blockState = level.getBlockState(blockPos);
+             ItemFrame itemFrame = this.getItemFrame(level, direction, blockPos);
+@@ -148,7 +149,7 @@ public class ComparatorBlock extends DiodeBlock implements EntityBlock {
+             int i = this.calculateOutputSignal(level, pos, state);
+             BlockEntity blockEntity = level.getBlockEntity(pos);
+             int i1 = blockEntity instanceof ComparatorBlockEntity ? ((ComparatorBlockEntity)blockEntity).getOutputSignal() : 0;
+-            if (i != i1 || state.getValue(POWERED) != this.shouldTurnOn(level, pos, state)) {
++            if (i != i1 || state.getValue(POWERED) != i > 0) { // Halcyon - shouldTurnOn would calculate the same once more
+                 TickPriority tickPriority = this.shouldPrioritize(level, pos, state) ? TickPriority.HIGH : TickPriority.NORMAL;
+                 level.scheduleTick(pos, this, 2, tickPriority);
+             }
+@@ -165,7 +166,7 @@ public class ComparatorBlock extends DiodeBlock implements EntityBlock {
+         }
+ 
+         if (i1 != i || state.getValue(MODE) == ComparatorMode.COMPARE) {
+-            boolean shouldTurnOn = this.shouldTurnOn(level, pos, state);
++            boolean shouldTurnOn = i > 0; // Halcyon - as above
+             boolean poweredValue = state.getValue(POWERED);
+             if (poweredValue && !shouldTurnOn) {
+                 // CraftBukkit start
+diff --git a/net/minecraft/world/level/block/DoorBlock.java b/net/minecraft/world/level/block/DoorBlock.java
+index 7f40ccfe379ab284424d730213b343e17239dc0c..335f39b2e17dd1248927c620fb0d0e56a6b509e5 100644
+--- a/net/minecraft/world/level/block/DoorBlock.java
++++ b/net/minecraft/world/level/block/DoorBlock.java
+@@ -233,10 +233,7 @@ public class DoorBlock extends Block {
+         int oldPower = state.getValue(DoorBlock.POWERED) ? net.minecraft.world.level.redstone.Redstone.SIGNAL_MAX : net.minecraft.world.level.redstone.Redstone.SIGNAL_MIN;
+ 
+         if (oldPower == 0 ^ power == 0) {
+-            org.bukkit.event.block.BlockRedstoneEvent event = new org.bukkit.event.block.BlockRedstoneEvent(bukkitBlock, oldPower, power);
+-            event.callEvent();
+-
+-            boolean flag = event.getNewCurrent() > 0;
++            boolean flag = org.bukkit.craftbukkit.event.CraftEventFactory.callRedstoneChange(level, pos, oldPower, power).getNewCurrent() > 0; // Halcyon - only if there is somebody to ask
+             // CraftBukkit end
+             if (flag != state.getValue(OPEN)) {
+                 this.playSound(null, level, pos, flag);
+diff --git a/net/minecraft/world/level/block/DropperBlock.java b/net/minecraft/world/level/block/DropperBlock.java
+index 39889413301d3d3ccede8b6437d739190c4a1ebb..426540ecb230bbf664f7e827fcd8218c07d53e4c 100644
+--- a/net/minecraft/world/level/block/DropperBlock.java
++++ b/net/minecraft/world/level/block/DropperBlock.java
+@@ -64,19 +64,15 @@ public class DropperBlock extends DispenserBlock {
+                     if (containerAt == null) {
+                         if (!org.bukkit.craftbukkit.event.CraftEventFactory.handleBlockPreDispenseEvent(level, pos, item, randomSlot)) return; // Paper - Add BlockPreDispenseEvent
+                         itemStack = DISPENSE_BEHAVIOUR.dispense(blockSource, item);
++                    } else if (org.bukkit.event.inventory.InventoryMoveItemEvent.getHandlerList().getRegisteredListeners().length == 0) { // Halcyon - nobody to ask
++                        itemStack = HopperBlockEntity.addItem(dispenserBlockEntity, containerAt, item.copyWithCount(1), direction.getOpposite()).isEmpty() ? item.copyWithCount(item.getCount() - 1) : item.copy();
+                     } else {
+                         // CraftBukkit start - Fire event when pushing items into other inventories
+                         org.bukkit.craftbukkit.inventory.CraftItemStack oitemstack = org.bukkit.craftbukkit.inventory.CraftItemStack.asCraftMirror(item.copyWithCount(1));
+ 
+-                        org.bukkit.inventory.Inventory destinationInventory;
+-                        // Have to special case large chests as they work oddly
+-                        if (containerAt instanceof net.minecraft.world.CompoundContainer compoundContainer) {
+-                            destinationInventory = new org.bukkit.craftbukkit.inventory.CraftInventoryDoubleChest(compoundContainer);
+-                        } else {
+-                            destinationInventory = containerAt.getOwner().getInventory();
+-                        }
++                        org.bukkit.inventory.Inventory destinationInventory = HopperBlockEntity.getInventory(containerAt); // Halcyon - no copies of both block entities
+ 
+-                        org.bukkit.event.inventory.InventoryMoveItemEvent event = new org.bukkit.event.inventory.InventoryMoveItemEvent(dispenserBlockEntity.getOwner().getInventory(), oitemstack, destinationInventory, true);
++                        org.bukkit.event.inventory.InventoryMoveItemEvent event = new org.bukkit.event.inventory.InventoryMoveItemEvent(HopperBlockEntity.getInventory(dispenserBlockEntity), oitemstack, destinationInventory, true);
+                         level.getCraftServer().getPluginManager().callEvent(event);
+                         if (event.isCancelled()) {
+                             return;
+diff --git a/net/minecraft/world/level/block/FenceGateBlock.java b/net/minecraft/world/level/block/FenceGateBlock.java
+index a5e686b90e532e3b656fca411936499c2b2020c7..4ec5c5dd996e3d4fce9c6fd542437eee575859ca 100644
+--- a/net/minecraft/world/level/block/FenceGateBlock.java
++++ b/net/minecraft/world/level/block/FenceGateBlock.java
+@@ -204,10 +204,7 @@ public class FenceGateBlock extends HorizontalDirectionalBlock {
+             if (oldPowered != hasNeighborSignal) {
+                 int newPower = hasNeighborSignal ? 15 : 0;
+                 int oldPower = oldPowered ? 15 : 0;
+-                org.bukkit.block.Block bukkitBlock = org.bukkit.craftbukkit.block.CraftBlock.at(level, pos);
+-                org.bukkit.event.block.BlockRedstoneEvent eventRedstone = new org.bukkit.event.block.BlockRedstoneEvent(bukkitBlock, oldPower, newPower);
+-                level.getCraftServer().getPluginManager().callEvent(eventRedstone);
+-                hasNeighborSignal = eventRedstone.getNewCurrent() > 0;
++                hasNeighborSignal = org.bukkit.craftbukkit.event.CraftEventFactory.callRedstoneChange(level, pos, oldPower, newPower).getNewCurrent() > 0; // Halcyon - only if there is somebody to ask
+             }
+             // CraftBukkit end
+             if (state.getValue(POWERED) != hasNeighborSignal) {
+diff --git a/net/minecraft/world/level/block/RedstoneTorchBlock.java b/net/minecraft/world/level/block/RedstoneTorchBlock.java
+index 33e2f2de19208b7af6551132887e310744b4b702..686daeff7cab2dd63231daecf34519f8cb78cd83 100644
+--- a/net/minecraft/world/level/block/RedstoneTorchBlock.java
++++ b/net/minecraft/world/level/block/RedstoneTorchBlock.java
+@@ -78,26 +78,16 @@ public class RedstoneTorchBlock extends BaseTorchBlock {
+             RedstoneTorchBlock.Toggle curr;
+             while ((curr = redstoneUpdateInfos.peek()) != null && level.getGameTime() - curr.when > 60L) {
+                 redstoneUpdateInfos.poll();
++                if (level.hlcyTorchToggles.addTo(curr.pos.asLong(), -1) == 1) level.hlcyTorchToggles.remove(curr.pos.asLong()); // Halcyon - count instead of search
+             }
+         }
+         // Paper end - Faster redstone torch rapid clock removal
+ 
+-        // CraftBukkit start
+-        org.bukkit.plugin.PluginManager manager = level.getCraftServer().getPluginManager();
+-        org.bukkit.block.Block block = org.bukkit.craftbukkit.block.CraftBlock.at(level, pos);
+-        int oldCurrent = state.getValue(LIT) ? 15 : 0;
+-
+-        org.bukkit.event.block.BlockRedstoneEvent event = new org.bukkit.event.block.BlockRedstoneEvent(block, oldCurrent, oldCurrent);
+-        // CraftBukkit end
+         if (state.getValue(LIT)) {
+             if (hasNeighborSignal) {
+                 // CraftBukkit start
+-                if (oldCurrent != 0) {
+-                    event.setNewCurrent(0);
+-                    manager.callEvent(event);
+-                    if (event.getNewCurrent() != 0) {
+-                        return;
+-                    }
++                if (org.bukkit.craftbukkit.event.CraftEventFactory.callRedstoneChange(level, pos, 15, 0).getNewCurrent() != 0) { // Halcyon - only if there is somebody to ask
++                    return;
+                 }
+                 // CraftBukkit end
+                 level.setBlock(pos, state.setValue(LIT, false), 3);
+@@ -108,12 +98,8 @@ public class RedstoneTorchBlock extends BaseTorchBlock {
+             }
+         } else if (!hasNeighborSignal && !isToggledTooFrequently(level, pos, false)) {
+             // CraftBukkit start
+-            if (oldCurrent != 15) {
+-                event.setNewCurrent(15);
+-                manager.callEvent(event);
+-                if (event.getNewCurrent() != 15) {
+-                    return;
+-                }
++            if (org.bukkit.craftbukkit.event.CraftEventFactory.callRedstoneChange(level, pos, 0, 15).getNewCurrent() != 15) { // Halcyon - only if there is somebody to ask
++                return;
+             }
+             // CraftBukkit end
+             level.setBlock(pos, state.setValue(LIT, true), 3);
+@@ -161,19 +147,10 @@ public class RedstoneTorchBlock extends BaseTorchBlock {
+         // Paper end - Faster redstone torch rapid clock removal
+         if (logToggle) {
+             list.add(new RedstoneTorchBlock.Toggle(pos.immutable(), level.getGameTime()));
++            level.hlcyTorchToggles.addTo(pos.asLong(), 1); // Halcyon - count instead of search
+         }
+ 
+-        int i = 0;
+-
+-        for (RedstoneTorchBlock.Toggle toggle : list) {
+-            if (toggle.pos.equals(pos)) {
+-                if (++i >= 8) {
+-                    return true;
+-                }
+-            }
+-        }
+-
+-        return false;
++        return level.hlcyTorchToggles.get(pos.asLong()) >= 8; // Halcyon
+     }
+ 
+     @Nullable
+diff --git a/net/minecraft/world/level/block/TrapDoorBlock.java b/net/minecraft/world/level/block/TrapDoorBlock.java
+index a2140d22dc58aa2df1afbeb5170d04fd65739d55..fbbde0396337c1f4d69fe5f6adedd814643202cd 100644
+--- a/net/minecraft/world/level/block/TrapDoorBlock.java
++++ b/net/minecraft/world/level/block/TrapDoorBlock.java
+@@ -134,9 +134,7 @@ public class TrapDoorBlock extends HorizontalDirectionalBlock implements SimpleW
+                 int oldPower = state.getValue(TrapDoorBlock.OPEN) ? 15 : 0;
+ 
+                 if (oldPower == 0 ^ power == 0 || neighborBlock.defaultBlockState().isSignalSource()) {
+-                    org.bukkit.event.block.BlockRedstoneEvent eventRedstone = new org.bukkit.event.block.BlockRedstoneEvent(bblock, oldPower, power);
+-                    level.getCraftServer().getPluginManager().callEvent(eventRedstone);
+-                    hasNeighborSignal = eventRedstone.getNewCurrent() > 0;
++                    hasNeighborSignal = org.bukkit.craftbukkit.event.CraftEventFactory.callRedstoneChange(level, pos, oldPower, power).getNewCurrent() > 0; // Halcyon - only if there is somebody to ask
+                 }
+                 // CraftBukkit end
+                 // Paper start - break redstone on trapdoors early
+diff --git a/net/minecraft/world/level/block/entity/CrafterBlockEntity.java b/net/minecraft/world/level/block/entity/CrafterBlockEntity.java
+index 9ce4b5a3954eda08ef587cf95dec8ed119b7a598..c82434a1ae1e9c2c1331e09b4410e309d955d4c9 100644
+--- a/net/minecraft/world/level/block/entity/CrafterBlockEntity.java
++++ b/net/minecraft/world/level/block/entity/CrafterBlockEntity.java
+@@ -280,8 +280,15 @@ public class CrafterBlockEntity extends RandomizableContainerBlockEntity impleme
+         }
+     }
+ 
++    // Halcyon - not showing a craft: a tick would change nothing
++    @Override
++    public boolean hlcyIsIdle() {
++        return this.craftingTicksRemaining <= 0;
++    }
++
+     public void setCraftingTicksRemaining(int craftingTicksRemaining) {
+         this.craftingTicksRemaining = craftingTicksRemaining;
++        this.hlcyWake(); // Halcyon
+     }
+ 
+     public int getRedstoneSignal() {
+diff --git a/net/minecraft/world/level/block/entity/HopperBlockEntity.java b/net/minecraft/world/level/block/entity/HopperBlockEntity.java
+index 9f6b954e90b5cfb7f21b9035dfeef4912048b1f7..947221200f757836b3e98816fbcfdd7b2e799c15 100644
+--- a/net/minecraft/world/level/block/entity/HopperBlockEntity.java
++++ b/net/minecraft/world/level/block/entity/HopperBlockEntity.java
+@@ -456,7 +456,7 @@ public class HopperBlockEntity extends RandomizableContainerBlockEntity implemen
+         }
+     }
+ 
+-    private static org.bukkit.inventory.Inventory getInventory(final Container container) {
++    public static org.bukkit.inventory.Inventory getInventory(final Container container) { // Halcyon - for droppers
+         final org.bukkit.inventory.Inventory sourceInventory;
+         if (container instanceof net.minecraft.world.CompoundContainer compoundContainer) {
+             // Have to special-case large chests as they work oddly
+diff --git a/net/minecraft/world/level/dimension/LevelStem.java b/net/minecraft/world/level/dimension/LevelStem.java
+index c2fb1b1d0d57b4fe24608f7833adc1e69ad962e4..84ceabed4ded895d7ad8e4aea5b771c2cbb79fe5 100644
+--- a/net/minecraft/world/level/dimension/LevelStem.java
++++ b/net/minecraft/world/level/dimension/LevelStem.java
+@@ -11,7 +11,7 @@ import net.minecraft.world.level.chunk.ChunkGenerator;
+ public record LevelStem(Holder<DimensionType> type, ChunkGenerator generator) {
+     public static final Codec<LevelStem> CODEC = RecordCodecBuilder.create(
+         instance -> instance.group(
+-                DimensionType.CODEC.fieldOf("type").forGetter(LevelStem::type), ChunkGenerator.CODEC.fieldOf("generator").forGetter(LevelStem::generator)
++                DimensionType.CODEC.fieldOf("type").forGetter(LevelStem::type), net.minecraft.server.level.VoidChunkGenerator.RAW_CODEC.fieldOf("generator").forGetter(LevelStem::generator)
+             )
+             .apply(instance, instance.stable(LevelStem::new))
+     );
+diff --git a/net/minecraft/world/level/levelgen/RandomState.java b/net/minecraft/world/level/levelgen/RandomState.java
+index e8f02f3b6c22b7d88c4f51e78fa62e3a674f33aa..828b184646f91b4c8387c7d735adeaefe6f4b581 100644
+--- a/net/minecraft/world/level/levelgen/RandomState.java
++++ b/net/minecraft/world/level/levelgen/RandomState.java
+@@ -18,7 +18,7 @@ public final class RandomState {
+     private final HolderGetter<NormalNoise.NoiseParameters> noises;
+     private final NoiseRouter router;
+     private final Climate.Sampler sampler;
+-    private final SurfaceSystem surfaceSystem;
++    private final java.util.function.Supplier<SurfaceSystem> surfaceSystem; // Halcyon - only noise worlds need it
+     private final PositionalRandomFactory aquiferRandom;
+     private final PositionalRandomFactory oreRandom;
+     private final Map<ResourceKey<NormalNoise.NoiseParameters>, NormalNoise> noiseIntances;
+@@ -41,7 +41,7 @@ public final class RandomState {
+         this.oreRandom = this.random.fromHashOf(ResourceLocation.withDefaultNamespace("ore")).forkPositional();
+         this.noiseIntances = new ConcurrentHashMap<>();
+         this.positionalRandoms = new ConcurrentHashMap<>();
+-        this.surfaceSystem = new SurfaceSystem(this, settings.defaultBlock(), settings.seaLevel(), this.random);
++        this.surfaceSystem = com.google.common.base.Suppliers.memoize(() -> new SurfaceSystem(this, settings.defaultBlock(), settings.seaLevel(), this.random)); // Halcyon
+         final boolean useLegacyRandomSource = settings.useLegacyRandomSource();
+ 
+         class NoiseWiringHelper implements DensityFunction.Visitor {
+@@ -141,7 +141,7 @@ public final class RandomState {
+     }
+ 
+     public SurfaceSystem surfaceSystem() {
+-        return this.surfaceSystem;
++        return this.surfaceSystem.get();
+     }
+ 
+     public PositionalRandomFactory aquiferRandom() {
+diff --git a/net/minecraft/world/level/levelgen/WorldDimensions.java b/net/minecraft/world/level/levelgen/WorldDimensions.java
+index b3f8696f1b2840e64820a49bdf3198fba617cd91..6591dae060603b4c46bf2d9ed38894a68f802655 100644
+--- a/net/minecraft/world/level/levelgen/WorldDimensions.java
++++ b/net/minecraft/world/level/levelgen/WorldDimensions.java
+@@ -103,16 +103,17 @@ public record WorldDimensions(Map<ResourceKey<LevelStem>, LevelStem> dimensions)
+     }
+ 
+     public boolean isDebug() {
+-        return this.overworld() instanceof DebugLevelSource;
++        return this.overworld() instanceof net.minecraft.server.level.VoidChunkGenerator generator && generator.isType("debug"); // Halcyon
+     }
+ 
+     private static PrimaryLevelData.SpecialWorldProperty specialWorldProperty(Registry<LevelStem> stemRegistry) {
+         return stemRegistry.getOptional(LevelStem.OVERWORLD).map(levelStem -> {
+             ChunkGenerator chunkGenerator = levelStem.generator();
+-            if (chunkGenerator instanceof DebugLevelSource) {
++            if (!(chunkGenerator instanceof net.minecraft.server.level.VoidChunkGenerator generator)) return PrimaryLevelData.SpecialWorldProperty.NONE; // Halcyon
++            if (generator.isType("debug")) { // Halcyon
+                 return PrimaryLevelData.SpecialWorldProperty.DEBUG;
+             } else {
+-                return chunkGenerator instanceof FlatLevelSource ? PrimaryLevelData.SpecialWorldProperty.FLAT : PrimaryLevelData.SpecialWorldProperty.NONE;
++                return generator.isType("flat") ? PrimaryLevelData.SpecialWorldProperty.FLAT : PrimaryLevelData.SpecialWorldProperty.NONE;
+             }
+         }).orElse(PrimaryLevelData.SpecialWorldProperty.NONE);
+     }
