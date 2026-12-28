@@ -131,6 +131,12 @@ public class PaperPluginManagerImpl implements PluginManager, DependencyContext 
         this.paperEventManager.callEvent(event);
     }
 
+    // Halcyon start - faster redstone
+    public void hlcyCallListeners(@NotNull Event event, org.bukkit.plugin.RegisteredListener[] listeners) {
+        this.paperEventManager.hlcyCallListeners(event, listeners);
+    }
+    // Halcyon end - faster redstone
+
     @Override
     public void registerEvents(@NotNull Listener listener, @NotNull Plugin plugin) {
         this.paperEventManager.registerEvents(listener, plugin);

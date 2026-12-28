@@ -1,5 +1,6 @@
 package org.bukkit.entity;
 
+import io.papermc.paper.block.BlockHidingPredicate;
 import com.destroystokyo.paper.ClientOption;
 import com.google.common.base.Preconditions;
 import io.papermc.paper.connection.PlayerGameConnection;
@@ -80,6 +81,11 @@ public interface Player extends HumanEntity, Conversable, OfflinePlayer, PluginM
     default net.kyori.adventure.identity.Identity identity() {
         return net.kyori.adventure.identity.Identity.identity(this.getUniqueId());
     }
+
+    void toggleXray(boolean xray);
+    boolean hasXray();
+    void hideTechIf(@Nullable BlockHidingPredicate hideTechIf);
+    void recalculateTechHider();
 
     /**
      * Gets an unmodifiable view of all known currently active bossbars.

@@ -1533,7 +1533,7 @@ public class CraftEventFactory {
 
     public static BlockRedstoneEvent callRedstoneChange(LevelAccessor level, BlockPos pos, int oldCurrent, int newCurrent) {
         BlockRedstoneEvent event = new BlockRedstoneEvent(CraftBlock.at(level, pos), oldCurrent, newCurrent); // todo normalize newCurrent change outcome
-        event.callEvent();
+        if (org.bukkit.craftbukkit.HlcyStoplag.listeners(BlockRedstoneEvent.getHandlerList(), pos.getX(), pos.getY(), pos.getZ()).length > 0) event.callEvent(); // Halcyon - only if there is somebody to ask
         return event;
     }
 

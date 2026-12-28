@@ -125,7 +125,7 @@ public record PaperWorldLoader(MinecraftServer server, String levelId) {
         final boolean hasWorldData = this.hasDimensionData(overworldStem);
         this.loadInitialWorld(overworldStem, hasWorldData);
         for (final LevelStem stem : levelStemRegistry) {
-            if (stem == overworldStem) {
+            if (stem == overworldStem || stem == levelStemRegistry.getValue(LevelStem.NETHER) || stem == levelStemRegistry.getValue(LevelStem.END)) { // Halcyon - no nether and end
                 continue;
             }
             this.loadInitialWorld(stem, this.hasDimensionData(stem));
@@ -133,8 +133,10 @@ public record PaperWorldLoader(MinecraftServer server, String levelId) {
 
         // ((DedicatedServer) this.server).forceDifficulty();
 
+        net.minecraft.world.level.ServerExplosion.hlcyLoad(); // Halcyon - faster TNT
         for (ServerLevel serverLevel : this.server.getAllLevels()) {
             this.server.prepareLevel(serverLevel);
+            net.minecraft.server.level.HlcyTickAreaFiles.load(serverLevel); // Halcyon - area tick rates
         }
     }
 

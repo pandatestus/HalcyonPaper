@@ -133,6 +133,7 @@ public class CraftChunk implements Chunk {
 
         int index = 0;
         ChunkAccess chunk = this.getHandle(ChunkStatus.FULL);
+        this.level.hlcyShareMoving(); // Halcyon - faster redstone
 
         BlockState[] states = new BlockState[chunk.blockEntities.size()];
         for (BlockPos pos : chunk.blockEntities.keySet()) {
@@ -150,6 +151,7 @@ public class CraftChunk implements Chunk {
             this.getWorld().getChunkAt(this.x, this.z); // Transient load for this tick
         }
         ChunkAccess chunk = this.getHandle(ChunkStatus.FULL);
+        this.level.hlcyShareMoving(); // Halcyon - faster redstone
 
         List<BlockState> states = new ArrayList<>();
         for (BlockPos pos : chunk.blockEntities.keySet()) {

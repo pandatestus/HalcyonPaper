@@ -453,11 +453,7 @@ public class CraftBlockData implements BlockData {
 
     public static void reloadCache() {
         ENCODER_CACHE.clear();
-        Block.BLOCK_STATE_REGISTRY.forEach(state -> {
-            CraftBlockData data = state.asBlockData();
-            data.parsedStates = state.getValues().toList();
-            ENCODER_CACHE.put(data.getAsString(), data);
-        });
+        // Halcyon - less memory: filled on demand by fromString
     }
 
     public static CraftBlockData fromString(@Nullable BlockType blockType, @Nullable String data) {

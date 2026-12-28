@@ -106,7 +106,6 @@ import net.minecraft.world.level.levelgen.PhantomSpawner;
 import net.minecraft.world.level.levelgen.WorldDimensions;
 import net.minecraft.world.level.levelgen.WorldGenSettings;
 import net.minecraft.world.level.levelgen.WorldOptions;
-import net.minecraft.world.level.levelgen.flat.FlatLevelGeneratorSettings;
 import net.minecraft.world.level.material.Fluid;
 import net.minecraft.world.level.saveddata.maps.MapId;
 import net.minecraft.world.level.saveddata.maps.MapItemSavedData;
@@ -287,6 +286,7 @@ public final class CraftServer implements Server {
     private final io.papermc.paper.potion.PaperPotionBrewer potionBrewer;
     public final io.papermc.paper.SparksFly spark;
     private final ServerConfiguration serverConfig = new PaperServerConfiguration();
+    private final CraftCoreHider coreHider = new CraftCoreHider();
 
     // Paper start - Folia region threading API
     private final io.papermc.paper.threadedregions.scheduler.FallbackRegionScheduler regionizedScheduler = new io.papermc.paper.threadedregions.scheduler.FallbackRegionScheduler();
@@ -530,6 +530,11 @@ public final class CraftServer implements Server {
 
     public void loadPlugins() {
         io.papermc.paper.plugin.entrypoint.LaunchEntryPointHandler.INSTANCE.enter(io.papermc.paper.plugin.entrypoint.Entrypoint.PLUGIN); // Paper - replace implementation
+    }
+
+    @Override
+    public CraftCoreHider getCoreHider() {
+        return coreHider;
     }
 
     @Override
@@ -1212,11 +1217,7 @@ public final class CraftServer implements Server {
 
             String flatGenSettings = creator.generatorSettings();
             if (flatGenSettings.isEmpty()) {
-                flatGenSettings = FlatLevelGeneratorSettings.CODEC.encodeStart(registryAccess.createSerializationContext(JsonOps.INSTANCE), FlatLevelGeneratorSettings.getDefault(
-                    registryAccess.lookupOrThrow(Registries.BIOME),
-                    registryAccess.lookupOrThrow(Registries.STRUCTURE_SET),
-                    registryAccess.lookupOrThrow(Registries.PLACED_FEATURE)
-                )).getOrThrow().toString();
+                flatGenSettings = "{}"; // Halcyon - the default names structures and features that do not exist here
             }
             DedicatedServerProperties.WorldDimensionData properties = new DedicatedServerProperties.WorldDimensionData(GsonHelper.parse(flatGenSettings), creator.type().name().toLowerCase(Locale.ROOT));
             WorldDimensions worldDimensions = properties.create(registryAccess);

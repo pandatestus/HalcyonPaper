@@ -1,0 +1,46 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: pandatestus <hendrikrinas14@gmail.com>
+Date: Mon, 28 Dec 2026 19:39:16 +0100
+Subject: [PATCH] Far view loads near chunks first
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+diff --git a/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java b/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
+index f56d799f7e9077d9021e4f3b696ccc0e8e776d2b..979bd370b1896c97ce7d9fb9b23db0dbdef97104 100644
+--- a/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
++++ b/ca/spottedleaf/moonrise/patches/chunk_system/player/RegionizedPlayerChunkLoader.java
+@@ -594,7 +594,7 @@ public final class RegionizedPlayerChunkLoader {
+         }
+ 
+         private double getMaxChunkLoadRate() {
+-            final double configRate = PlatformHooks.get().configPlayerMaxLoadRate();
++            final double configRate = this.farView.rate(PlatformHooks.get().configPlayerMaxLoadRate()); // Halcyon - far view
+ 
+             return configRate <= 0.0 || configRate > (double)MAX_RATE ? (double)MAX_RATE : Math.max(1.0, configRate);
+         }
+@@ -606,7 +606,7 @@ public final class RegionizedPlayerChunkLoader {
+         }
+ 
+         private double getMaxChunkSendRate() {
+-            final double configRate = PlatformHooks.get().configPlayerMaxSendRate();
++            final double configRate = this.farView.rate(PlatformHooks.get().configPlayerMaxSendRate()); // Halcyon - far view
+ 
+             return configRate <= 0.0 || configRate > (double)MAX_RATE ? (double)MAX_RATE : Math.max(1.0, configRate);
+         }
+diff --git a/net/minecraft/server/network/ServerCommonPacketListenerImpl.java b/net/minecraft/server/network/ServerCommonPacketListenerImpl.java
+index 4c390cbc937cdafaf9e5ede345ba01991f8437e6..62ef2f480c53dffb8c85317b980ad3394e5087cc 100644
+--- a/net/minecraft/server/network/ServerCommonPacketListenerImpl.java
++++ b/net/minecraft/server/network/ServerCommonPacketListenerImpl.java
+@@ -141,6 +141,12 @@ public abstract class ServerCommonPacketListenerImpl implements ServerCommonPack
+ 
+     @Override
+     public void handlePong(final ServerboundPongPacket serverboundPongPacket) {
++        // Halcyon start - far view
++        if (this instanceof ServerGamePacketListenerImpl game) {
++            final var loader = game.player.moonrise$getChunkLoader();
++            if (loader != null) loader.getFarView().pong(serverboundPongPacket.getId());
++        }
++        // Halcyon end - far view
+     }
+ 
+     // Paper start

@@ -480,6 +480,7 @@ public class WorldConfiguration extends ConfigurationPart {
         public boolean splitOverstackedLoot = true;
         public IntOr.Disabled fallingBlockHeightNerf = IntOr.Disabled.DISABLED;
         public IntOr.Disabled tntEntityHeightNerf = IntOr.Disabled.DISABLED;
+        public boolean oldTntMovement = true; // Halcyon - 1.21.8 movement of tnt and falling blocks
     }
 
     public UnsupportedSettings unsupportedSettings;

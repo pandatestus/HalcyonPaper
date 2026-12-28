@@ -2936,6 +2936,53 @@ public class CraftPlayer extends CraftHumanEntity implements Player, PluginMessa
 
     private @Nullable Set<net.kyori.adventure.bossbar.BossBar> activeBossBars;
 
+    // Halcyon start - tech hider
+    private boolean xray;
+    private io.papermc.paper.block.BlockHidingPredicate hideTechIf;
+
+    @Override
+    public void toggleXray(final boolean xray) {
+        this.xray = xray;
+        recalculateTechHider();
+    }
+
+    public boolean hasXray() {
+        return xray;
+    }
+
+    @Override
+    public void hideTechIf(final io.papermc.paper.block.@Nullable BlockHidingPredicate hideTechIf) {
+        this.hideTechIf = hideTechIf;
+        recalculateTechHider();
+    }
+
+    public io.papermc.paper.block.BlockHidingPredicate getHideTechIf() {
+        return hideTechIf;
+    }
+
+    private boolean techHiderResendScheduled;
+
+    // several changes in a row only resend the chunks once
+    @Override
+    public void recalculateTechHider() {
+        if (this.techHiderResendScheduled) return;
+        this.techHiderResendScheduled = true;
+        net.minecraft.server.MinecraftServer.getServer().scheduleOnMain(this::resendTechHiderChunks);
+    }
+
+    private void resendTechHiderChunks() {
+        this.techHiderResendScheduled = false;
+        ServerPlayer handle = this.getHandle();
+        if (handle.connection == null || handle.moonrise$getChunkLoader() == null) return;
+
+        for (long key : FeatureHooks.getSentChunkKeys(handle)) {
+            net.minecraft.world.level.chunk.LevelChunk chunk = handle.level().getChunkSource().getChunkNow(net.minecraft.world.level.ChunkPos.getX(key), net.minecraft.world.level.ChunkPos.getZ(key));
+            if (chunk != null) net.minecraft.server.network.PlayerChunkSender.sendChunk(handle.connection, handle.level(), chunk);
+        }
+        handle.moonrise$getChunkLoader().getFarView().resendCores();
+    }
+    // Halcyon end - tech hider
+
     @Override
     public @NonNull Iterable<? extends net.kyori.adventure.bossbar.BossBar> activeBossBars() {
         if (this.activeBossBars != null) {

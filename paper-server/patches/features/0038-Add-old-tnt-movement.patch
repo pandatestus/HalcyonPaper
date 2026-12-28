@@ -1,0 +1,307 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: pandatestus <hendrikrinas14@gmail.com>
+Date: Sun, 27 Dec 2026 14:33:31 +0100
+Subject: [PATCH] Add old tnt movement
+
+TNT and falling blocks move exactly as in 1.21.8 (fixes.old-tnt-movement).
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+diff --git a/ca/spottedleaf/moonrise/patches/collisions/CollisionUtil.java b/ca/spottedleaf/moonrise/patches/collisions/CollisionUtil.java
+index 11d4f2d5caba52b492b8e130faa4701f3980b0f1..d3f6a640cd6634cd47879f78fa6383a046e044bb 100644
+--- a/ca/spottedleaf/moonrise/patches/collisions/CollisionUtil.java
++++ b/ca/spottedleaf/moonrise/patches/collisions/CollisionUtil.java
+@@ -2017,7 +2017,8 @@ public final class CollisionUtil {
+ 
+                                         // Not using the epsilon violates the collision rules but this is what Vanilla does.
+                                         // Check BlockCollisions.class
+-                                        if (blockCollision == Shapes.block()) {
++                                        // Halcyon - 1.21.8 movement: a wall that is touched by a rounding error does not collide
++                                        if (blockCollision == Shapes.block() && (entity == null || !entity.hlcyOldMovement())) {
+                                             if (!aabb.intersects(singleAABB)) {
+                                                 continue;
+                                             }
+diff --git a/net/minecraft/world/entity/Entity.java b/net/minecraft/world/entity/Entity.java
+index bea975af0b8be42883bac92d0366cf93ebadc0fc..31feaf8ffe84706bb6b34d374ea82e07c62aa4de 100644
+--- a/net/minecraft/world/entity/Entity.java
++++ b/net/minecraft/world/entity/Entity.java
+@@ -1197,7 +1197,7 @@ public abstract class Entity
+             ProfilerFiller profiler = Profiler.get();
+             profiler.push("move");
+             if (this.stuckSpeedMultiplier.lengthSqr() > 1.0E-7) {
+-                if (moverType != MoverType.PISTON) {
++                if (moverType != MoverType.PISTON || this.hlcyOldMovement()) { // Halcyon - 1.21.8 movement
+                     delta = delta.multiply(this.stuckSpeedMultiplier);
+                 }
+ 
+@@ -1260,6 +1260,11 @@ public abstract class Entity
+             if (this.isRemoved()) {
+                 profiler.pop();
+             } else {
++                // Halcyon start - 1.21.8 movement
++                if (this.hlcyOldMovement()) {
++                    this.hlcyStopAfterCollisions(effectState, xCollision, zCollision, delta.y != movement.y);
++                } else
++                // Halcyon end - 1.21.8 movement
+                 if (this.canSimulateMovement() && (movedVertically && this.verticalCollision || this.horizontalCollision)) {
+                     this.restituteMovementAfterCollisions(effectState, xCollision, zCollision, movement);
+                 }
+@@ -1654,6 +1659,27 @@ public abstract class Entity
+         return colliders.isEmpty() ? maxDistance : -Shapes.collide(Direction.Axis.Y, aabb, colliders, -maxDistance);
+     }
+ 
++    // Halcyon start - 1.21.8 movement of tnt and falling blocks
++    public boolean hlcyOldMovement() {
++        return false;
++    }
++
++    private void hlcyStopAfterCollisions(final BlockState effectState, final boolean xCollision, final boolean zCollision, final boolean yCollision) {
++        Vec3 motion = this.getDeltaMovement();
++        double y = motion.y;
++        if (yCollision) {
++            boolean slime = effectState.is(Blocks.SLIME_BLOCK);
++            if (!slime && !(effectState.getBlock() instanceof net.minecraft.world.level.block.BedBlock) || this.isSuppressingBounce()) {
++                y = 0.0;
++            } else if (y < 0.0) {
++                y = slime ? -y * 0.8 : -y * 0.66F * 0.8;
++            }
++        }
++
++        this.setDeltaMovement(xCollision ? 0.0 : motion.x, y, zCollision ? 0.0 : motion.z);
++    }
++    // Halcyon end - 1.21.8 movement of tnt and falling blocks
++
+     private Vec3 collide(final Vec3 movement) {
+         // Paper start - optimise collisions
+         final boolean xZero = movement.x == 0.0;
+@@ -1847,7 +1873,7 @@ public abstract class Entity
+                 Vec3 delta = movement.to().subtract(movement.from());
+                 int maxMovementIterations = 16;
+                 if (movement.axisDependentOriginalMovement().isPresent() && delta.lengthSqr() > 0.0) {
+-                    for (Direction.Axis axis : Direction.axisStepOrder(movement.axisDependentOriginalMovement().get())) {
++                    for (Direction.Axis axis : Direction.axisStepOrder(this.hlcyOldMovement() ? delta : movement.axisDependentOriginalMovement().get())) {
+                         double axisMove = delta.get(axis);
+                         if (axisMove != 0.0) {
+                             Vec3 to = pos.relative(axis.getPositive(), axisMove);
+@@ -1880,10 +1906,7 @@ public abstract class Entity
+         boolean debugEntityBlockIntersections = this.level instanceof ServerLevel serverLevel
+             && serverLevel.getServer().debugSubscribers().hasAnySubscriberFor(DebugSubscriptions.ENTITY_BLOCK_INTERSECTIONS);
+         AtomicInteger iterations = new AtomicInteger();
+-        BlockGetter.forEachBlockIntersectedBetween(
+-            from,
+-            to,
+-            deflatedBoundingBoxAtTarget,
++        final BlockGetter.BlockStepVisitor visitor = // Halcyon - 1.21.8 movement
+             (blockIntersection, iteration) -> {
+                 if (!this.isAlive()) {
+                     return false;
+@@ -1937,8 +1960,14 @@ public abstract class Entity
+                         return true;
+                     }
+                 }
+-            }
+-        );
++            };
++        // Halcyon start - 1.21.8 movement
++        if (this.hlcyOldMovement()) {
++            HlcyOldMovement.forEachBlock(from, to, deflatedBoundingBoxAtTarget, visitor);
++        } else {
++            BlockGetter.forEachBlockIntersectedBetween(from, to, deflatedBoundingBoxAtTarget, visitor);
++        }
++        // Halcyon end - 1.21.8 movement
+         return iterations.get() + 1;
+     }
+ 
+@@ -1963,6 +1992,7 @@ public abstract class Entity
+     public boolean collidedWithShapeMovingFrom(final Vec3 from, final Vec3 to, final List<AABB> aabbs) {
+         AABB boundingBoxAtFrom = this.makeBoundingBox(from);
+         Vec3 travelVector = to.subtract(from);
++        if (this.hlcyOldMovement()) return HlcyOldMovement.collides(boundingBoxAtFrom, travelVector, aabbs); // Halcyon - 1.21.8 movement
+         return boundingBoxAtFrom.collidedAlongVector(travelVector, aabbs);
+     }
+ 
+diff --git a/net/minecraft/world/entity/HlcyOldMovement.java b/net/minecraft/world/entity/HlcyOldMovement.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..f17160bb6a1b78bf01ff0e67744ce180894a5c98
+--- /dev/null
++++ b/net/minecraft/world/entity/HlcyOldMovement.java
+@@ -0,0 +1,125 @@
++package net.minecraft.world.entity;
++
++import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
++import it.unimi.dsi.fastutil.longs.LongSet;
++import java.util.List;
++import java.util.Optional;
++import net.minecraft.core.BlockPos;
++import net.minecraft.util.Mth;
++import net.minecraft.world.level.BlockGetter;
++import net.minecraft.world.phys.AABB;
++import net.minecraft.world.phys.Vec3;
++
++/**
++ * Halcyon - which blocks a moving tnt touches, exactly as in 1.21.8 (fixes.old-tnt-movement).
++ * Since then the game also looks at the start and the way of moves shorter than a block, so tnt pushed out of
++ * powder snow gets stuck in it, and shrinks the box, so tnt that only touches honey no longer slides.
++ */
++final class HlcyOldMovement {
++
++    private HlcyOldMovement() {}
++
++    static void forEachBlock(Vec3 from, Vec3 to, AABB boundingBox, BlockGetter.BlockStepVisitor visitor) {
++        Vec3 vec3 = to.subtract(from);
++        if (vec3.lengthSqr() < Mth.square(0.99999F)) {
++            for (BlockPos blockPos : BlockPos.betweenClosed(boundingBox)) {
++                if (!visitor.visit(blockPos, 0)) {
++                    return;
++                }
++            }
++
++            return;
++        } else {
++            LongSet set = new LongOpenHashSet();
++            Vec3 minPosition = boundingBox.getMinPosition();
++            Vec3 vec31 = minPosition.subtract(vec3);
++            int i = addCollisionsAlongTravel(set, vec31, minPosition, boundingBox, visitor);
++            if (i < 0) {
++                return;
++            } else {
++                for (BlockPos blockPos1 : BlockPos.betweenClosed(boundingBox)) {
++                    if (!set.contains(blockPos1.asLong()) && !visitor.visit(blockPos1, i + 1)) {
++                        return;
++                    }
++                }
++
++                return;
++            }
++        }
++    }
++
++    private static int addCollisionsAlongTravel(LongSet output, Vec3 from, Vec3 to, AABB boundingBox, BlockGetter.BlockStepVisitor stepVisitor) {
++        Vec3 vec3 = to.subtract(from);
++        int floor = Mth.floor(from.x);
++        int floor1 = Mth.floor(from.y);
++        int floor2 = Mth.floor(from.z);
++        int i = Mth.sign(vec3.x);
++        int i1 = Mth.sign(vec3.y);
++        int i2 = Mth.sign(vec3.z);
++        double d = i == 0 ? Double.MAX_VALUE : i / vec3.x;
++        double d1 = i1 == 0 ? Double.MAX_VALUE : i1 / vec3.y;
++        double d2 = i2 == 0 ? Double.MAX_VALUE : i2 / vec3.z;
++        double d3 = d * (i > 0 ? 1.0 - Mth.frac(from.x) : Mth.frac(from.x));
++        double d4 = d1 * (i1 > 0 ? 1.0 - Mth.frac(from.y) : Mth.frac(from.y));
++        double d5 = d2 * (i2 > 0 ? 1.0 - Mth.frac(from.z) : Mth.frac(from.z));
++        int i3 = 0;
++        BlockPos.MutableBlockPos mutableBlockPos = new BlockPos.MutableBlockPos();
++
++        while (d3 <= 1.0 || d4 <= 1.0 || d5 <= 1.0) {
++            if (d3 < d4) {
++                if (d3 < d5) {
++                    floor += i;
++                    d3 += d;
++                } else {
++                    floor2 += i2;
++                    d5 += d2;
++                }
++            } else if (d4 < d5) {
++                floor1 += i1;
++                d4 += d1;
++            } else {
++                floor2 += i2;
++                d5 += d2;
++            }
++
++            if (i3++ > 16) {
++                break;
++            }
++
++            Optional<Vec3> optional = AABB.clip(floor, floor1, floor2, floor + 1, floor1 + 1, floor2 + 1, from, to);
++            if (!optional.isEmpty()) {
++                Vec3 vec31 = optional.get();
++                double d6 = Mth.clamp(vec31.x, floor + 1.0E-5F, floor + 1.0 - 1.0E-5F);
++                double d7 = Mth.clamp(vec31.y, floor1 + 1.0E-5F, floor1 + 1.0 - 1.0E-5F);
++                double d8 = Mth.clamp(vec31.z, floor2 + 1.0E-5F, floor2 + 1.0 - 1.0E-5F);
++                int floor3 = Mth.floor(d6 + boundingBox.getXsize());
++                int floor4 = Mth.floor(d7 + boundingBox.getYsize());
++                int floor5 = Mth.floor(d8 + boundingBox.getZsize());
++
++                for (int i4 = floor; i4 <= floor3; i4++) {
++                    for (int i5 = floor1; i5 <= floor4; i5++) {
++                        for (int i6 = floor2; i6 <= floor5; i6++) {
++                            if (output.add(BlockPos.asLong(i4, i5, i6)) && !stepVisitor.visit(mutableBlockPos.set(i4, i5, i6), i3)) {
++                                return -1;
++                            }
++                        }
++                    }
++                }
++            }
++        }
++
++        return i3;
++    }
++
++    static boolean collides(final AABB from, final Vec3 travel, final List<AABB> boxes) {
++        final Vec3 center = from.getCenter();
++        final Vec3 to = center.add(travel);
++        for (final AABB box : boxes) {
++            final AABB inflated = box.inflate(from.getXsize() * 0.5, from.getYsize() * 0.5, from.getZsize() * 0.5);
++            if (inflated.contains(to) || inflated.contains(center) || inflated.clip(center, to).isPresent()) {
++                return true;
++            }
++        }
++        return false;
++    }
++}
+diff --git a/net/minecraft/world/entity/item/FallingBlockEntity.java b/net/minecraft/world/entity/item/FallingBlockEntity.java
+index d32af0f840e76004b637f84e91270382ded5287a..10d5425f232a98d2f37467df969318324712de54 100644
+--- a/net/minecraft/world/entity/item/FallingBlockEntity.java
++++ b/net/minecraft/world/entity/item/FallingBlockEntity.java
+@@ -148,6 +148,13 @@ public class FallingBlockEntity extends Entity {
+         return 0.04;
+     }
+ 
++    // Halcyon start - 1.21.8 movement
++    @Override
++    public boolean hlcyOldMovement() {
++        return this.level().paperConfig().fixes.oldTntMovement;
++    }
++    // Halcyon end - 1.21.8 movement
++
+     @Override
+     public void tick() {
+         if (this.blockState.isAir()) {
+@@ -266,7 +273,7 @@ public class FallingBlockEntity extends Entity {
+                 }
+             }
+ 
+-            this.setDeltaMovement(this.getDeltaMovement().scale(this.getAirDrag()));
++            this.setDeltaMovement(this.getDeltaMovement().scale(this.hlcyOldMovement() ? 0.98 : this.getAirDrag()));
+             this.setRequiresPrecisePosition(this.horizontalCollision || this.verticalCollision);
+         }
+     }
+diff --git a/net/minecraft/world/entity/item/PrimedTnt.java b/net/minecraft/world/entity/item/PrimedTnt.java
+index d0961a772aef797c9374af28c15282ff9761d9c9..57c3f0f9375d809da11124f2499c3c021884efeb 100644
+--- a/net/minecraft/world/entity/item/PrimedTnt.java
++++ b/net/minecraft/world/entity/item/PrimedTnt.java
+@@ -103,6 +103,13 @@ public class PrimedTnt extends Entity implements TraceableEntity {
+         return 0.04;
+     }
+ 
++    // Halcyon start - 1.21.8 movement
++    @Override
++    public boolean hlcyOldMovement() {
++        return this.level().paperConfig().fixes.oldTntMovement;
++    }
++    // Halcyon end - 1.21.8 movement
++
+     @Override
+     public void tick() {
+         if (this.level().spigotConfig.maxTntTicksPerTick > 0 && ++this.level().spigotConfig.currentPrimedTnt > this.level().spigotConfig.maxTntTicksPerTick) { return; } // Spigot
+@@ -116,7 +123,7 @@ public class PrimedTnt extends Entity implements TraceableEntity {
+             return;
+         }
+         // Paper end - Configurable TNT height nerf
+-        this.setDeltaMovement(this.getDeltaMovement().scale(this.getAirDrag()));
++        this.setDeltaMovement(this.getDeltaMovement().scale(this.hlcyOldMovement() ? 0.98 : this.getAirDrag()));
+         if (this.onGround()) {
+             this.setDeltaMovement(this.getDeltaMovement().multiply(0.7, -0.5, 0.7));
+         }
