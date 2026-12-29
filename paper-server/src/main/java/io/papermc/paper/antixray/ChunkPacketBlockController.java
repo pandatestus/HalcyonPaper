@@ -1,7 +1,7 @@
 package io.papermc.paper.antixray;
 
 import it.unimi.dsi.fastutil.shorts.ShortArrayList;
-import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
@@ -21,14 +21,10 @@ import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.GlobalPalette;
 import net.minecraft.world.level.chunk.LevelChunk;
-import net.minecraft.world.level.chunk.LevelChunkSection;
 import net.minecraft.world.level.chunk.Palette;
-import net.minecraft.world.level.chunk.PalettedContainer;
-import org.bukkit.Material;
 import org.bukkit.craftbukkit.BlockHider;
 import org.bukkit.craftbukkit.CraftCoreHider;
 import org.bukkit.craftbukkit.SignHider;
-import org.bukkit.craftbukkit.entity.CraftPlayer;
 
 public class ChunkPacketBlockController {
 
@@ -86,25 +82,20 @@ public class ChunkPacketBlockController {
 
         for (int chunkSectionIndex = 0; chunkSectionIndex <= maxChunkSectionIndex; chunkSectionIndex++) {
 
-            LevelChunkSection section = chunk.getSections()[chunkSectionIndex];
-            if (section == null || section.hasOnlyAir()) {
-                continue;
-            }
+            // the palette in the packet, not the one of the section: FAWE replaces sections on its own threads
+            Palette<BlockState> palette = chunkPacketInfo.getPalette(chunkSectionIndex);
+            int paletteSize = palette.getSize();
 
+            // inside a core hidden air looks like end stone too, elsewhere sections with nothing to hide are skipped
             // a custom predicate may hide any block, so only the default one can be ruled out by the palette
             int sectionMinY = chunk.getSectionYFromSectionIndex(chunkSectionIndex) << 4;
-            if (player.getBukkitEntity().getHideTechIf() == null
-                && !coreHider.touches(chunk, sectionMinY)
-                && !section.maybeHas(state -> BlockHider.getBlocks().contains(BlockHider.getMaterial(state)))) {
+            if (!coreHider.touches(chunk, sectionMinY)
+                && (chunkPacketInfo.hlcyOnlyAir(chunkSectionIndex) || player.getBukkitEntity().getHideTechIf() == null
+                    && !palette.maybeHas(state -> BlockHider.getBlocks().contains(BlockHider.getMaterial(state))))) {
                 continue;
             }
 
-            PalettedContainer<BlockState> states = section.getStates();
-
             int disguiseIndex = -1;
-
-            Palette<BlockState> palette = states.data.palette();
-            int paletteSize = palette.getSize();
 
             for (int disguiseI = 0; disguiseI < paletteSize; disguiseI++) {
                 if (palette.valueFor(disguiseI) == disguiseState) {
@@ -113,25 +104,14 @@ public class ChunkPacketBlockController {
                 }
             }
 
-            if (disguiseIndex == -1) {
-                ShortArrayList positions = new ShortArrayList();
-                BlockState[] newStates = collectHiddenBlocksInSection(player.getBukkitEntity(), coreHider, chunk, chunkSectionIndex, section, disguiseState, positions);
-
-                if (!positions.isEmpty()) {
-                    SectionPos sectionPos = SectionPos.of(chunk.getPos(), chunk.getSectionYFromSectionIndex(chunkSectionIndex));
-
-                    ClientboundSectionBlocksUpdatePacket updatePacket = new ClientboundSectionBlocksUpdatePacket(sectionPos, positions.toShortArray(), newStates);
-
-                    chunkPacketInfo.getChunkPacket().getExtraPackets().add(updatePacket);
-                }
-                disguiseIndex = 0;
-            }
+            ShortArrayList missing = new ShortArrayList(); // hidden places, if the palette has no disguise
 
             bitStorageReader.setBits(chunkPacketInfo.getBits(chunkSectionIndex));
             bitStorageWriter.setBits(chunkPacketInfo.getBits(chunkSectionIndex));
             bitStorageReader.setIndex(chunkPacketInfo.getIndex(chunkSectionIndex));
             bitStorageWriter.setIndex(chunkPacketInfo.getIndex(chunkSectionIndex));
 
+            int blocks = 0;
             for (int idx = 0; idx < 4096; idx++) {
                 int originalIndex = bitStorageReader.read();
                 BlockState state = palette.valueFor(originalIndex);
@@ -152,7 +132,7 @@ public class ChunkPacketBlockController {
                         }
                     }
 
-                    newIndex = signIndex != -1 ? signIndex : disguiseIndex;
+                    newIndex = signIndex != -1 ? signIndex : Math.max(disguiseIndex, 0);
 
                     if (signIndex == -1) {
                         BlockPos signPos = worldPos.immutable();
@@ -161,40 +141,25 @@ public class ChunkPacketBlockController {
                         extraPackets.add(SignHider.stolenSignData(player, signPos));
                     }
                 } else if (BlockHider.shouldHide(player.getBukkitEntity(), BlockHider.getMaterial(state), worldPos) || coreHider.shouldHideCore(worldPos, player.getUUID())) {
-                    newIndex = disguiseIndex;
+                    newIndex = Math.max(disguiseIndex, 0);
+                    if (disguiseIndex == -1) missing.add((short) (localX << 8 | localZ << 4 | localY));
                 } else {
                     newIndex = originalIndex;
                 }
 
                 bitStorageWriter.write(newIndex);
+                if (!palette.valueFor(newIndex).isAir()) blocks++;
             }
+            chunkPacketInfo.hlcyWriteCount(chunkSectionIndex, blocks);
 
             bitStorageWriter.flush();
-        }
-    }
 
-    private BlockState[] collectHiddenBlocksInSection(CraftPlayer player, CraftCoreHider coreHider, LevelChunk chunk, int chunkSectionIndex, LevelChunkSection section, BlockState disguise, ShortArrayList positions) {
-        List<BlockState> states = new ArrayList<>();
-
-        int baseX = chunk.getPos().x << 4;
-        int baseZ = chunk.getPos().z << 4;
-        int baseY = chunk.getSectionYFromSectionIndex(chunkSectionIndex) << 4;
-
-        for (int x = 0; x < 16; x++) {
-            for (int y = 0; y < 16; y++) {
-                for (int z = 0; z < 16; z++) {
-                    BlockState state = section.getBlockState(x, y, z);
-                    BlockPos pos = new BlockPos(baseX + x, baseY + y, baseZ + z);
-                    Material material = BlockHider.getMaterial(state);
-                    if (BlockHider.shouldHide(player, material, pos) || coreHider.shouldHideCore(pos, player.getUniqueId())) {
-                        states.add(disguise);
-                        positions.add((short) ((x << 8) | (z << 4) | y));
-                    }
-                }
+            if (!missing.isEmpty()) {
+                BlockState[] disguises = new BlockState[missing.size()];
+                Arrays.fill(disguises, disguiseState);
+                chunkPacketInfo.getChunkPacket().getExtraPackets().add(new ClientboundSectionBlocksUpdatePacket(SectionPos.of(chunk.getPos(), sectionMinY >> 4), missing.toShortArray(), disguises));
             }
         }
-
-        return states.toArray(new BlockState[0]);
     }
 
     public void onBlockChange(Level level, BlockPos blockPos, BlockState newBlockState, BlockState oldBlockState, int flags, int maxUpdateDepth) {

@@ -2,6 +2,7 @@ package org.bukkit.craftbukkit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
@@ -9,6 +10,10 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 import static org.mockito.Mockito.withSettings;
 
+import io.netty.buffer.Unpooled;
+import io.papermc.paper.antixray.ChunkPacketBlockController;
+import io.papermc.paper.antixray.ChunkPacketInfo;
+import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -17,13 +22,20 @@ import java.util.UUID;
 import java.util.function.Predicate;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
+import net.minecraft.network.FriendlyByteBuf;
+import net.minecraft.network.protocol.Packet;
+import net.minecraft.network.protocol.game.ClientboundLevelChunkWithLightPacket;
+import net.minecraft.network.protocol.game.ClientboundSectionBlocksUpdatePacket;
+import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.HlcyRegion;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.item.PrimedTnt;
+import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.ServerExplosion;
+import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.DoorBlock;
 import net.minecraft.world.level.block.SlabBlock;
@@ -32,8 +44,12 @@ import net.minecraft.world.level.block.TrapDoorBlock;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.block.state.properties.DoubleBlockHalf;
 import net.minecraft.world.level.block.state.properties.SlabType;
+import net.minecraft.world.level.chunk.LevelChunk;
+import net.minecraft.world.level.chunk.LevelChunkSection;
+import net.minecraft.world.level.chunk.PalettedContainer;
 import net.minecraft.world.phys.Vec3;
 import org.bukkit.craftbukkit.block.CraftBlock;
+import org.bukkit.craftbukkit.entity.CraftPlayer;
 import org.bukkit.support.environment.Normal;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -284,5 +300,93 @@ public class CraftCoreHiderTest {
         when(entity.blockPosition()).thenReturn(new BlockPos(10, y, 10));
         when(entity.getEyePosition()).thenReturn(new Vec3(10.5, y + 1.62, 10.5));
         return entity;
+    }
+
+    @Test
+    public void signIsGoneOnceItsPlaceIsShown() {
+        this.buildRoom(3);
+        BlockPos sign = this.hider.getBlueSignPos();
+        assertTrue(this.hidden(sign));
+        this.blocks.remove(sign);
+        this.hider.notifyBlocksDestroyed(this.world, sign, new ArrayList<>());
+        assertNull(this.hider.getBlueSignPos());
+    }
+
+    @Test
+    public void chunkPacketShowsOnlyEndStoneInTheCore() throws ReflectiveOperationException {
+        for (boolean disguise : new boolean[]{true, false}) { // with and without end stone in the palette
+            for (boolean empty : new boolean[]{true, false}) {
+                PalettedContainer<BlockState> states = CraftCoreHiderTest.container(disguise);
+                if (!empty) for (int x = 0; x < 16; x++) states.set(x, 3, 5, Blocks.STONE.defaultBlockState());
+                this.assertShown(states, UUID.randomUUID(), pos -> Blocks.END_STONE.defaultBlockState());
+                UUID member = UUID.randomUUID();
+                CraftPlayer blue = mock(CraftPlayer.class, withSettings().stubOnly());
+                when(blue.getUniqueId()).thenReturn(member);
+                this.hider.addBluePlayer(blue);
+                this.assertShown(states, member, pos -> states.get(pos.getX(), pos.getY(), pos.getZ()));
+            }
+        }
+    }
+
+    private static PalettedContainer<BlockState> container(boolean disguise) {
+        return new PalettedContainer<>(Block.BLOCK_STATE_REGISTRY, Blocks.AIR.defaultBlockState(), PalettedContainer.Strategy.SECTION_STATES, disguise ? BlockHider.getHiderPreset() : null);
+    }
+
+    // reads the packet like a client: the section and its number of blocks, then the updates that come after it
+    @SuppressWarnings("unchecked")
+    private void assertShown(PalettedContainer<BlockState> states, UUID viewer, java.util.function.Function<BlockPos, BlockState> expected) throws ReflectiveOperationException {
+        LevelChunkSection section = new LevelChunkSection(states, mock(PalettedContainer.class, withSettings().stubOnly()));
+        LevelChunk chunk = mock(LevelChunk.class, withSettings().stubOnly());
+        when(chunk.getSections()).thenReturn(new LevelChunkSection[]{section});
+        when(chunk.getSectionsCount()).thenReturn(1);
+        when(chunk.getSectionYFromSectionIndex(0)).thenReturn(0);
+        when(chunk.getPos()).thenReturn(new ChunkPos(0, 0));
+        ServerPlayer player = mock(ServerPlayer.class, withSettings().stubOnly());
+        CraftPlayer bukkit = mock(CraftPlayer.class, withSettings().stubOnly());
+        when(player.getUUID()).thenReturn(viewer);
+        when(player.getBukkitEntity()).thenReturn(bukkit);
+        ClientboundLevelChunkWithLightPacket packet = mock(ClientboundLevelChunkWithLightPacket.class, withSettings().stubOnly());
+        List<Packet<?>> after = new ArrayList<>();
+        when(packet.getExtraPackets()).thenReturn(after);
+
+        FriendlyByteBuf buffer = new FriendlyByteBuf(Unpooled.buffer());
+        ChunkPacketInfo<BlockState> info = new ChunkPacketInfo<>(packet, chunk);
+        section.write(buffer, info, 0);
+        byte[] bytes = new byte[buffer.readableBytes()];
+        buffer.getBytes(0, bytes);
+        info.setBuffer(bytes);
+
+        Field running = MinecraftServer.class.getDeclaredField("SERVER");
+        running.setAccessible(true);
+        Object before = running.get(null);
+        MinecraftServer server = mock(MinecraftServer.class, withSettings().stubOnly());
+        server.server = mock(CraftServer.class, withSettings().stubOnly());
+        when(server.server.getCoreHider()).thenReturn(this.hider);
+        running.set(null, server);
+        try {
+            ChunkPacketBlockController.NO_OPERATION_INSTANCE.obfuscate(info, player);
+        } finally {
+            running.set(null, before);
+        }
+
+        FriendlyByteBuf client = new FriendlyByteBuf(Unpooled.wrappedBuffer(bytes));
+        int count = client.readShort();
+        PalettedContainer<BlockState> shown = CraftCoreHiderTest.container(false);
+        shown.read(client);
+        for (Packet<?> extra : after) {
+            ClientboundSectionBlocksUpdatePacket update = (ClientboundSectionBlocksUpdatePacket) extra;
+            for (int i = 0; i < update.getPositions().length; i++) {
+                int pos = update.getPositions()[i];
+                BlockState old = shown.getAndSet(pos >> 8 & 15, pos & 15, pos >> 4 & 15, update.getStates()[i]);
+                count += (old.isAir() ? 1 : 0) - (update.getStates()[i].isAir() ? 1 : 0);
+            }
+        }
+        int blocks = 0;
+        for (BlockPos pos : BlockPos.betweenClosed(0, 0, 0, 15, 15, 15)) {
+            BlockState state = shown.get(pos.getX(), pos.getY(), pos.getZ());
+            assertEquals(expected.apply(pos), state);
+            if (!state.isAir()) blocks++;
+        }
+        assertEquals(blocks, count);
     }
 }

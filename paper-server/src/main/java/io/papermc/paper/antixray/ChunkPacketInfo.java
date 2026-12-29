@@ -14,6 +14,7 @@ public class ChunkPacketInfo<T> {
     private final int[] indexes;
     private final Object[][] presetValues;
     private byte[] buffer;
+    private final int[] hlcyCounts; // Halcyon - where the block count of each section is
 
     public ChunkPacketInfo(ClientboundLevelChunkWithLightPacket chunkPacket, LevelChunk chunk) {
         this.chunkPacket = chunkPacket;
@@ -22,6 +23,7 @@ public class ChunkPacketInfo<T> {
         bits = new int[sections];
         palettes = new Object[sections];
         indexes = new int[sections];
+        hlcyCounts = new int[sections];
         presetValues = new Object[sections][];
     }
 
@@ -31,6 +33,22 @@ public class ChunkPacketInfo<T> {
 
     public LevelChunk getChunk() {
         return chunk;
+    }
+
+    public void hlcySetCount(int chunkSectionIndex, int index) {
+        hlcyCounts[chunkSectionIndex] = index;
+    }
+
+    /** The count of what the player gets to see: the client subtracts from it with every opened place and leaves out sections with 0. */
+    public void hlcyWriteCount(int chunkSectionIndex, int blocks) {
+        int index = hlcyCounts[chunkSectionIndex];
+        buffer[index] = (byte) (blocks >> 8);
+        buffer[index + 1] = (byte) blocks;
+    }
+
+    public boolean hlcyOnlyAir(int chunkSectionIndex) {
+        int index = hlcyCounts[chunkSectionIndex];
+        return buffer[index] == 0 && buffer[index + 1] == 0;
     }
 
     public byte[] getBuffer() {

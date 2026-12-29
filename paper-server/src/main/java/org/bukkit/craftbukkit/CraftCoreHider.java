@@ -544,17 +544,18 @@ public class CraftCoreHider implements CoreHider {
     }
 
     public boolean shouldHideSign(ServerPlayer player, BlockPos pos) {
-        if (pos.equals(blueSignPos) && !teamBlue.contains(player.getUUID())) return false;
-        if (pos.equals(redSignPos) && !teamRed.contains(player.getUUID())) return false;
+        if (pos.equals(getBlueSignPos()) && !teamBlue.contains(player.getUUID())) return false;
+        if (pos.equals(getRedSignPos()) && !teamRed.contains(player.getUUID())) return false;
         return true;
     }
 
+    /** Null once the place is shown, the sign would stand in the hole. */
     public BlockPos getBlueSignPos() {
-        return blueSignPos;
+        return unhiddenBlue.contains(blueSignPos) ? null : blueSignPos;
     }
 
     public BlockPos getRedSignPos() {
-        return redSignPos;
+        return unhiddenRed.contains(redSignPos) ? null : redSignPos;
     }
 
     public boolean touches(LevelChunk chunk, int sectionMinY) {

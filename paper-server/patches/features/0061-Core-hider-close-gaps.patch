@@ -1,0 +1,83 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: pandatestus <hendrikrinas14@gmail.com>
+Date: Tue, 29 Dec 2026 20:29:39 +0100
+Subject: [PATCH] Core hider: close gaps
+
+
+diff --git a/net/minecraft/server/network/ServerCommonPacketListenerImpl.java b/net/minecraft/server/network/ServerCommonPacketListenerImpl.java
+index a28d9280d8743bf8c375a66ba58b1fb959f451f1..6f44dae7153bd714fd08190301425f43fb0f8093 100644
+--- a/net/minecraft/server/network/ServerCommonPacketListenerImpl.java
++++ b/net/minecraft/server/network/ServerCommonPacketListenerImpl.java
+@@ -369,9 +369,8 @@ public abstract class ServerCommonPacketListenerImpl implements net.minecraft.ne
+                 boolean hullHide = coreHider.shouldHideCore(blockEventPacket.getPos(), player.getUniqueId());
+ 
+                 if (org.bukkit.craftbukkit.BlockHider.shouldHide(player, blockEventPacket.getBlock().defaultBlockState().getBukkitMaterial(), blockEventPacket.getPos()) || hullHide) {
+-                    if (coreHider.shouldHideSign(serverPlayer, blockEventPacket.getPos())) {
+-                        packet = new net.minecraft.network.protocol.game.ClientboundBlockUpdatePacket(blockEventPacket.getPos(), org.bukkit.craftbukkit.BlockHider.getState(player));
+-                    }
++                    if (!coreHider.shouldHideSign(serverPlayer, blockEventPacket.getPos())) return; // the sign stays
++                    packet = new net.minecraft.network.protocol.game.ClientboundBlockUpdatePacket(blockEventPacket.getPos(), org.bukkit.craftbukkit.BlockHider.getState(player));
+                 }
+ 
+                 // if ((techhider.shouldHideChunk(blockEventPacket.getPos()) && techhider.isHidden(blockEventPacket.getBlock().defaultBlockState())) || hullHide) {
+@@ -401,9 +400,18 @@ public abstract class ServerCommonPacketListenerImpl implements net.minecraft.ne
+             }
+ 
+             case net.minecraft.network.protocol.game.ClientboundLevelParticlesPacket particlesPacket -> {
+-                boolean hullHide = coreHider.shouldHideCore(net.minecraft.core.BlockPos.containing(particlesPacket.getX(), particlesPacket.getY(), particlesPacket.getZ()), player.getUniqueId());
+-
+-                if (hullHide) return;
++                net.minecraft.core.BlockPos at = net.minecraft.core.BlockPos.containing(particlesPacket.getX(), particlesPacket.getY(), particlesPacket.getZ());
++                if (coreHider.shouldHideCore(at, player.getUniqueId())) return;
++
++                net.minecraft.core.particles.ParticleOptions particle = particlesPacket.getParticle();
++                // somebody landed: only who sees the block below the feet gets its particles
++                if (particle instanceof net.minecraft.core.particles.BlockParticleOption block
++                    && (coreHider.shouldHideCore(at.below(), player.getUniqueId())
++                        || org.bukkit.craftbukkit.BlockHider.shouldHide(player, org.bukkit.craftbukkit.BlockHider.getMaterial(block.getState()), at))) return;
++                // flies to the sculk sensor that heard something
++                if (particle instanceof net.minecraft.core.particles.VibrationParticleOption vibration
++                    && vibration.getDestination().getPosition(serverPlayer.level())
++                        .filter(to -> coreHider.shouldHideCore(net.minecraft.core.BlockPos.containing(to), player.getUniqueId())).isPresent()) return;
+             }
+ 
+             case net.minecraft.network.protocol.game.ClientboundBlockEntityDataPacket blockEntityDataPacket -> {
+diff --git a/net/minecraft/server/network/ServerGamePacketListenerImpl.java b/net/minecraft/server/network/ServerGamePacketListenerImpl.java
+index 40eb2c935fe1d73af28f5a2039beb5e01aaef036..4e12d22420d7ff6972be24c362beea4e5263169d 100644
+--- a/net/minecraft/server/network/ServerGamePacketListenerImpl.java
++++ b/net/minecraft/server/network/ServerGamePacketListenerImpl.java
+@@ -1004,16 +1004,16 @@ public class ServerGamePacketListenerImpl
+         if (this.player.canInteractWithBlock(blockPos, 1.0)) {
+             if (serverLevel.isLoaded(blockPos)) {
+                 BlockState blockState = serverLevel.getBlockState(blockPos);
++                // Halcyon start - tech hider: a hidden block is end stone here too, also for its block entity data below
++                if (org.bukkit.craftbukkit.BlockHider.shouldHide(this.player.getBukkitEntity(), org.bukkit.craftbukkit.BlockHider.getMaterial(blockState), blockPos)
++                    || this.server.server.getCoreHider().shouldHideCore(blockPos, this.player.getUUID())) {
++                    blockState = org.bukkit.craftbukkit.BlockHider.ENDSTONE;
++                }
++                // Halcyon end - tech hider
+ 
+                 boolean flag = this.player.hasInfiniteMaterials() && packet.includeData();
+                 ItemStack cloneItemStack = blockState.getCloneItemStack(serverLevel, blockPos, flag);
+ 
+-                org.bukkit.Material material = blockState.getBukkitMaterial();
+-                if(blockState.hasProperty(net.minecraft.world.level.block.state.properties.BlockStateProperties.WATERLOGGED) && blockState.getValue(net.minecraft.world.level.block.state.properties.BlockStateProperties.WATERLOGGED)) material = org.bukkit.Material.WATER;
+-                if(org.bukkit.craftbukkit.BlockHider.shouldHide(player.getBukkitEntity(), material, blockPos)) {
+-                    cloneItemStack = org.bukkit.craftbukkit.BlockHider.ENDSTONE.getCloneItemStack(serverLevel, blockPos, flag);
+-                }
+-
+                 // if(techhider.shouldHideChunk(serverLevel.getChunk(blockPos.getX(), blockPos.getZ())) && techhider.isHidden(blockState)) {
+                 //     cloneItemStack = net.minecraft.server.level.Techhider.ENDSTONE.getCloneItemStack(serverLevel, blockPos, flag);
+                 // }
+diff --git a/net/minecraft/world/level/chunk/LevelChunkSection.java b/net/minecraft/world/level/chunk/LevelChunkSection.java
+index df08df59d19d7f7260d358639a9e632ee8a2085e..df51700de1dcfd475351336e51876ea366b9ac65 100644
+--- a/net/minecraft/world/level/chunk/LevelChunkSection.java
++++ b/net/minecraft/world/level/chunk/LevelChunkSection.java
+@@ -347,6 +347,7 @@ public class LevelChunkSection implements ca.spottedleaf.moonrise.patches.block_
+         this.write(buffer, null, 0);
+     }
+     public void write(FriendlyByteBuf buffer, io.papermc.paper.antixray.ChunkPacketInfo<BlockState> chunkPacketInfo, int chunkSectionIndex) {
++        if (chunkPacketInfo != null) chunkPacketInfo.hlcySetCount(chunkSectionIndex, buffer.writerIndex()); // Halcyon - tech hider
+         buffer.writeShort(this.nonEmptyBlockCount);
+         this.states.write(buffer, chunkPacketInfo, chunkSectionIndex);
+         this.biomes.write(buffer, null, chunkSectionIndex);
