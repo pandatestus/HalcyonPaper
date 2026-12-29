@@ -1,0 +1,20 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: pandatestus <hendrikrinas14@gmail.com>
+Date: Tue, 29 Dec 2026 17:47:53 +0100
+Subject: [PATCH] Rehearsal of servers in reserve
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+diff --git a/net/minecraft/server/WorldLoader.java b/net/minecraft/server/WorldLoader.java
+index a98fc36109bdd664be5811299bd1f1d77984dbe7..74116a519c2ccce9fcb9f875bf2d87360fad2414 100644
+--- a/net/minecraft/server/WorldLoader.java
++++ b/net/minecraft/server/WorldLoader.java
+@@ -78,7 +78,7 @@ public class WorldLoader {
+                                                     }
+                                                 })
+                                                 .thenApplyAsync(managers -> {
+-                                                    managers.updateComponentsAndStaticRegistryTags();
++                                                    if (!org.bukkit.craftbukkit.HlcyPool.rehearsing) managers.updateComponentsAndStaticRegistryTags(); // Halcyon - servers in reserve
+                                                     return resultFactory.create(resources, managers, resourcesLoadContext, worldDataAndRegistries.cookie);
+                                                 }, mainThreadExecutor);
+                                         },

@@ -157,6 +157,7 @@ public class PaperRegistryListenerManager {
     }
 
     public <M, T extends Keyed, B extends PaperRegistryBuilder<M, T>> void runFreezeListeners(final ResourceKey<? extends Registry<M>> resourceKey, final Conversions conversions) {
+        if (org.bukkit.craftbukkit.HlcyPool.rehearsing) return; // Halcyon - servers in reserve
         final RegistryEntry<M, T> entry = PaperRegistries.getEntry(resourceKey);
         if (entry == null || !entry.meta().modificationApiSupport().canAdd() || !this.composeEventType.hasHandlers(entry.apiKey())) {
             return;
