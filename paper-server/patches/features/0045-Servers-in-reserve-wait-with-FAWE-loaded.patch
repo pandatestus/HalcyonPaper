@@ -1,0 +1,167 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: pandatestus <hendrikrinas14@gmail.com>
+Date: Tue, 29 Dec 2026 18:48:45 +0100
+Subject: [PATCH] Servers in reserve wait with FAWE loaded
+
+
+diff --git a/net/minecraft/server/MinecraftServer.java b/net/minecraft/server/MinecraftServer.java
+index f223d0986a2730aacfd48167671a2d23d0a146cf..b8f1f4ea402a97f52ada81d2166e6860917119b9 100644
+--- a/net/minecraft/server/MinecraftServer.java
++++ b/net/minecraft/server/MinecraftServer.java
+@@ -215,7 +215,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+     public static final String SERVER_THREAD_NAME = "Server thread";
+     public LevelStorageSource.LevelStorageAccess storageSource;
+     protected final PlayerDataStorage playerDataStorage;
+-    private final SavedDataStorage savedDataStorage;
++    private SavedDataStorage savedDataStorage; // Halcyon - not final: servers in reserve
+     public final io.papermc.paper.world.MapDataCache mapDataCache = new io.papermc.paper.world.MapDataCache(this); // Paper - Unload unused map data
+     private final List<Runnable> tickables = Lists.newArrayList();
+     // Paper - per-level GameRules
+@@ -267,12 +267,12 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+     private long delayedTasksMaxNextTickTimeNanos;
+     private boolean mayHaveDelayedTasks;
+     private final PackRepository packRepository;
+-    private final WorldGenSettings worldGenSettings;
++    private WorldGenSettings worldGenSettings; // Halcyon - not final
+     private final ServerScoreboard scoreboard = new ServerScoreboard(this);
+     private @Nullable Stopwatches stopwatches;
+     private @Nullable CommandStorage commandStorage;
+-    private final CustomBossEvents customBossEvents;
+-    private final RandomSequences randomSequences;
++    private CustomBossEvents customBossEvents; // Halcyon - not final
++    private RandomSequences randomSequences; // Halcyon - not final
+     // Paper - per-level WeatherData
+     private final ServerFunctionManager functionManager;
+     private boolean enforceWhitelist;
+@@ -292,7 +292,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+     private final DiscontinuousFrame tickFrame;
+     private final PacketProcessor packetProcessor;
+     // Paper - per-level scheduledEvents
+-    private final ServerClockManager clockManager;
++    private ServerClockManager clockManager; // Halcyon - not final
+ 
+     public static <S extends MinecraftServer> S spin(final Function<Thread, S> factory) {
+         ca.spottedleaf.dataconverter.minecraft.datatypes.MCTypeRegistry.init(); // Paper - rewrite data converter system
+@@ -603,6 +603,48 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+         };
+     }
+ 
++    // Halcyon start - servers in reserve: from here on the folder is the one of the real server
++    private @Nullable Registry<LevelStem> hlcyDimensions;
++
++    /** the registry has the generator of the world this server has waited with */
++    public LevelStem hlcyStem(final ResourceKey<LevelStem> key, final LevelStem stem) {
++        LevelStem own = this.hlcyDimensions == null ? null : this.hlcyDimensions.getValue(key);
++        return own == null ? stem : own;
++    }
++
++    protected void hlcyChangeFolder() throws IOException {
++        this.storageSource.close();
++        LevelStorageSource.LevelStorageAccess access;
++        try {
++            access = LevelStorageSource.createDefault(this.server.getWorldContainer().toPath()).validateAndCreateAccess(this.storageSource.getLevelId());
++        } catch (net.minecraft.world.level.validation.ContentValidationException e) {
++            throw new IOException(e);
++        }
++        this.storageSource = access;
++        access.createPlayerStorage(); // creates the folder, the path is still the same
++
++        // like Main and the constructor
++        if (access.hasWorldData()) {
++            com.mojang.serialization.Dynamic<?> tag = net.minecraft.util.datafix.DataFixers.getFileFixer().fix(access, access.getUnfixedDataTagWithFallback(), new net.minecraft.util.worldupdate.UpgradeProgress(this.notificationManager));
++            io.papermc.paper.world.migration.WorldFolderMigration.migrateStartupWorld(access, this.worldLoaderContext.datapackWorldRegistries(), access.getLevelId(), LevelStem.OVERWORLD, Level.OVERWORLD);
++            net.minecraft.world.level.storage.LevelDataAndDimensions data = LevelStorageSource.getLevelDataAndDimensions(
++                access, tag, this.worldLoaderContext.dataConfiguration(), this.worldLoaderContext.datapackDimensions().lookupOrThrow(Registries.LEVEL_STEM),
++                this.worldLoaderContext.datapackWorldRegistries(), Level.OVERWORLD
++            );
++            this.worldData = data.worldDataAndGenSettings().data();
++            this.worldGenSettings = data.worldDataAndGenSettings().genSettings();
++            this.hlcyDimensions = data.dimensions().dimensionsRegistryAccess().lookupOrThrow(Registries.LEVEL_STEM);
++        }
++        // the old one is not closed: that would save it into the new folder
++        this.savedDataStorage = new SavedDataStorage(access.getLevelPath(LevelResource.ROOT).resolve(LevelResource.DATA.id()), this.fixerUpper, this.registries.compositeAccess());
++        this.randomSequences = this.savedDataStorage.computeIfAbsent(RandomSequences.TYPE);
++        this.clockManager = this.savedDataStorage.computeIfAbsent(ServerClockManager.TYPE);
++        this.clockManager.init(this);
++        this.customBossEvents = this.savedDataStorage.computeIfAbsent(CustomBossEvents.TYPE);
++        ((net.minecraft.server.players.CachedUserNameToIdResolver) this.services().nameToIdCache()).hlcyReload();
++    }
++    // Halcyon end
++
+     protected void loadLevel(final String levelId) { // CraftBukkit
+         boolean startedWorldLoadProfiling = !JvmProfiler.INSTANCE.isRunning()
+             && SharedConstants.DEBUG_JFR_PROFILING_ENABLE_LEVEL_LOADING
+diff --git a/net/minecraft/server/dedicated/DedicatedServer.java b/net/minecraft/server/dedicated/DedicatedServer.java
+index a312faa8ff4e58966c76bef6b03586d0360cc7ad..f888cec530a1b71883f8401501f60811ded2cbfd 100644
+--- a/net/minecraft/server/dedicated/DedicatedServer.java
++++ b/net/minecraft/server/dedicated/DedicatedServer.java
+@@ -246,6 +246,17 @@ public class DedicatedServer extends MinecraftServer implements ServerInterface
+         this.getPlayerList().loadAndSaveFiles(); // Must be after convertNames
+         // Paper end - fix converting txt to json file
+         org.spigotmc.WatchdogThread.doStart(org.spigotmc.SpigotConfig.timeoutTime, org.spigotmc.SpigotConfig.restartOnCrash); // Paper - start watchdog thread
++        // Halcyon start - servers in reserve: the console and the port come after the wait, and what differs between servers is read again
++        boolean waited = org.bukkit.craftbukkit.HlcyPool.isLate();
++        if (waited) {
++            this.server.loadPlugins();
++            org.bukkit.craftbukkit.HlcyPool.awaitLate(this.server);
++            this.settings.hlcyReload(this.options);
++            properties = this.settings.getProperties();
++            this.hlcyChangeFolder();
++            this.getPlayerList().loadAndSaveFiles();
++        }
++        // Halcyon end
+         consoleThread.start(); // Paper - Enhance console tab completions for brigadier commands; start console thread after MinecraftServer.console & PaperConfig are initialized
+         io.papermc.paper.command.PaperCommands.registerCommands(this); // Paper - setup /paper command
+         this.server.spark.registerCommandBeforePlugins(this.server); // Paper - spark
+@@ -293,7 +304,7 @@ public class DedicatedServer extends MinecraftServer implements ServerInterface
+ 
+         if (!org.bukkit.craftbukkit.HlcyFightAreas.load()) return false; // Halcyon - fight areas: a broken fight-areas.yml stops the start
+         // CraftBukkit start
+-        this.server.loadPlugins();
++        if (!waited) this.server.loadPlugins(); // Halcyon
+         this.server.enablePlugins(org.bukkit.plugin.PluginLoadOrder.STARTUP);
+         // CraftBukkit end
+ 
+@@ -341,7 +352,7 @@ public class DedicatedServer extends MinecraftServer implements ServerInterface
+         LOGGER.info("Done preparing level \"{}\" ({})", this.getLevelIdName(), time); // Paper - Improve startup message, add total time
+         this.initPostWorld(); // Paper - don't include plugins in world preparation time
+         if (properties.announcePlayerAchievements != null) {
+-            this.getAllLevels().forEach(l -> l.getGameRules().set(GameRules.SHOW_ADVANCEMENT_MESSAGES, properties.announcePlayerAchievements, this.overworld())); // Paper - per-world game rules
++            this.getAllLevels().forEach(l -> l.getGameRules().set(GameRules.SHOW_ADVANCEMENT_MESSAGES, this.getProperties().announcePlayerAchievements, this.overworld())); // Paper - per-world game rules
+         }
+ 
+         if (properties.enableQuery) {
+diff --git a/net/minecraft/server/dedicated/DedicatedServerSettings.java b/net/minecraft/server/dedicated/DedicatedServerSettings.java
+index 842b81a94c538b30c42d1eb101919669f17fe989..615af3473ef6cf5b614a2932f2a9ff585b4f69aa 100644
+--- a/net/minecraft/server/dedicated/DedicatedServerSettings.java
++++ b/net/minecraft/server/dedicated/DedicatedServerSettings.java
+@@ -14,6 +14,11 @@ public class DedicatedServerSettings {
+         // CraftBukkit end
+     }
+ 
++    /** Halcyon - servers in reserve: the proxy has written another port and whitelist */
++    void hlcyReload(joptsimple.OptionSet optionset) {
++        this.properties = DedicatedServerProperties.fromFile(this.source, optionset);
++    }
++
+     public DedicatedServerProperties getProperties() {
+         return this.properties;
+     }
+diff --git a/net/minecraft/server/players/CachedUserNameToIdResolver.java b/net/minecraft/server/players/CachedUserNameToIdResolver.java
+index 7443744e3f256983e52a1cefcaf66082e4a46a7b..f3ca670dbf3b829a77d6c80e7e0f20dfbd565394 100644
+--- a/net/minecraft/server/players/CachedUserNameToIdResolver.java
++++ b/net/minecraft/server/players/CachedUserNameToIdResolver.java
+@@ -57,6 +57,13 @@ public class CachedUserNameToIdResolver implements UserNameToIdResolver {
+         Lists.reverse(this.load()).forEach(this::safeAdd);
+     }
+ 
++    /** Halcyon - servers in reserve: the file of the real folder, only the cache of the waiting server was read so far */
++    public void hlcyReload() {
++        this.profilesByName.clear();
++        this.profilesByUUID.clear();
++        Lists.reverse(this.load()).forEach(this::safeAdd);
++    }
++
+     private void safeAdd(final CachedUserNameToIdResolver.GameProfileInfo profileInfo) {
+         try { this.stateLock.lock(); // Paper - Fix GameProfileCache concurrency
+         NameAndId nameAndId = profileInfo.nameAndId();

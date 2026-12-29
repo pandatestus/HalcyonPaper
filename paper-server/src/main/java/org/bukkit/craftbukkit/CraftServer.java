@@ -603,7 +603,7 @@ public final class CraftServer implements Server {
         }
     }
 
-    private void enablePlugin(Plugin plugin) {
+    void enablePlugin(Plugin plugin) { // Halcyon - servers in reserve
         try {
             List<Permission> perms = plugin.getDescription().getPermissions();
             List<Permission> permsToLoad = new ArrayList<>(); // Paper

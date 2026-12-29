@@ -167,7 +167,7 @@ public record PaperWorldLoader(MinecraftServer server, String levelId) {
             Main.forceUpgrade(this.server.storageSource, DataFixers.getDataFixer(), this.server.options.has("eraseCache"), () -> true, this.server.registryAccess(), this.server.options.has("recreateRegionFiles"));
         }
 
-        this.server.createLevel(stem, loading, worldDataAndGenSettings);
+        this.server.createLevel(this.server.hlcyStem(loading.info().stemKey(), stem), loading, worldDataAndGenSettings); // Halcyon - servers in reserve
     }
 
     private boolean hasDimensionData(final LevelStem stem) {
