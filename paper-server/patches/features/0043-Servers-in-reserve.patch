@@ -1,0 +1,19 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: pandatestus <hendrikrinas14@gmail.com>
+Date: Tue, 29 Dec 2026 16:45:09 +0100
+Subject: [PATCH] Servers in reserve
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+diff --git a/net/minecraft/server/Main.java b/net/minecraft/server/Main.java
+index 19a010995713797e79633d0e7d2309f101eaa10f..feacf96d81346dbacb2427b155bd7da67942685c 100644
+--- a/net/minecraft/server/Main.java
++++ b/net/minecraft/server/Main.java
+@@ -117,6 +117,7 @@ public class Main {
+             Thread.ofPlatform().daemon().name("DataConverter MCTypeRegistry init thread").start(ca.spottedleaf.dataconverter.minecraft.datatypes.MCTypeRegistry::init);
+             // Paper end - Perf: Init DataConverter asynchronously
+             Util.startTimerHackThread();
++            org.bukkit.craftbukkit.HlcyPool.await(); // Halcyon - servers in reserve
+             Path settingsFile = Paths.get("server.properties");
+             DedicatedServerSettings settings = new DedicatedServerSettings(options); // CraftBukkit - CLI argument support
+             settings.forceSave();
