@@ -1,0 +1,122 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: pandatestus <hendrikrinas14@gmail.com>
+Date: Tue, 29 Dec 2026 18:48:45 +0100
+Subject: [PATCH] Servers in reserve wait with FAWE loaded
+
+
+diff --git a/net/minecraft/server/MinecraftServer.java b/net/minecraft/server/MinecraftServer.java
+index 301103022fcd8dc42934d5fbe49dd5e1bae5286b..6dbc8eda3ae08484049d27ca33db410515ef3197 100644
+--- a/net/minecraft/server/MinecraftServer.java
++++ b/net/minecraft/server/MinecraftServer.java
+@@ -498,6 +498,19 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+     protected void forceDifficulty() {
+     }
+ 
++    // Halcyon start - servers in reserve: from here on the folder is the one of the real server
++    protected void hlcyChangeFolder() throws IOException {
++        this.storageSource.close();
++        try {
++            this.storageSource = LevelStorageSource.createDefault(this.server.getWorldContainer().toPath()).validateAndCreateAccess(this.storageSource.getLevelId(), LevelStem.OVERWORLD);
++        } catch (net.minecraft.world.level.validation.ContentValidationException e) {
++            throw new IOException(e);
++        }
++        this.storageSource.createPlayerStorage(); // creates the folder, the path is still the same
++        this.getProfileCache().hlcyReload();
++    }
++    // Halcyon end
++
+     // CraftBukkit start
+     private void loadWorld0(String levelId) {
+         // Mostly modelled off of net.minecraft.server.Main
+@@ -606,6 +619,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+             org.bukkit.generator.BiomeProvider biomeProvider = this.server.getBiomeProvider(name);
+ 
+             net.minecraft.world.level.storage.PrimaryLevelData primaryLevelData;
++            LevelStem hlcyStem = null; // Halcyon
+             WorldLoader.DataLoadContext context = this.worldLoader;
+             Registry<LevelStem> contextLevelStemRegistry = context.datapackDimensions().lookupOrThrow(Registries.LEVEL_STEM);
+             if (dataTag != null) {
+@@ -613,6 +627,8 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+                     dataTag, context.dataConfiguration(), contextLevelStemRegistry, context.datapackWorldgen()
+                 );
+                 primaryLevelData = (net.minecraft.world.level.storage.PrimaryLevelData) levelDataAndDimensions.worldData();
++                // Halcyon - servers in reserve: the registry has the generator of the world it has waited with
++                if (org.bukkit.craftbukkit.HlcyPool.isLate()) hlcyStem = levelDataAndDimensions.dimensions().dimensionsRegistryAccess().lookupOrThrow(Registries.LEVEL_STEM).getValue(levelStemKey);
+             } else {
+                 LevelSettings levelSettings;
+                 WorldOptions worldOptions;
+@@ -656,7 +672,7 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+             List<CustomSpawner> list = ImmutableList.of(
+                 new PhantomSpawner(), new PatrolSpawner(), new CatSpawner(), new VillageSiege(), new WanderingTraderSpawner(serverLevelData)
+             );
+-            LevelStem customStem = levelStemRegistry.getValue(levelStemKey);
++            LevelStem customStem = hlcyStem != null ? hlcyStem : levelStemRegistry.getValue(levelStemKey); // Halcyon - servers in reserve
+ 
+             org.bukkit.generator.WorldInfo worldInfo = new org.bukkit.craftbukkit.generator.CraftWorldInfo(serverLevelData, levelStorageAccess, org.bukkit.World.Environment.getEnvironment(dimension), customStem.type().value(), customStem.generator(), this.registryAccess()); // Paper - Expose vanilla BiomeProvider from WorldInfo
+             if (biomeProvider == null && chunkGenerator != null) {
+diff --git a/net/minecraft/server/dedicated/DedicatedServer.java b/net/minecraft/server/dedicated/DedicatedServer.java
+index 6bbbd3d803354cdda9dcc8c1d12b8a3bbc6dafe1..9a9b02a5a565158f814a69f0a3ee9ffab1039d86 100644
+--- a/net/minecraft/server/dedicated/DedicatedServer.java
++++ b/net/minecraft/server/dedicated/DedicatedServer.java
+@@ -179,6 +179,18 @@ public class DedicatedServer extends MinecraftServer implements ServerInterface
+         this.getPlayerList().loadAndSaveFiles(); // Must be after convertNames
+         // Paper end - fix converting txt to json file
+         org.spigotmc.WatchdogThread.doStart(org.spigotmc.SpigotConfig.timeoutTime, org.spigotmc.SpigotConfig.restartOnCrash); // Paper - start watchdog thread
++        // Halcyon start - servers in reserve: the console and the port come after the wait, and what differs between servers is read again
++        boolean waited = org.bukkit.craftbukkit.HlcyPool.isLate();
++        if (waited) {
++            this.server.loadPlugins();
++            org.bukkit.craftbukkit.HlcyPool.awaitLate(this.server);
++            this.settings.hlcyReload(this.options);
++            properties = this.settings.getProperties();
++            this.hlcyChangeFolder();
++            this.getPlayerList().loadAndSaveFiles();
++            this.getPlayerList().setUsingWhiteList(properties.whiteList.get());
++        }
++        // Halcyon end
+         thread.start(); // Paper - Enhance console tab completions for brigadier commands; start console thread after MinecraftServer.console & PaperConfig are initialized
+         io.papermc.paper.command.PaperCommands.registerCommands(this); // Paper - setup /paper command
+         this.server.spark.registerCommandBeforePlugins(this.server); // Paper - spark
+@@ -231,7 +243,7 @@ public class DedicatedServer extends MinecraftServer implements ServerInterface
+ 
+         if (!org.bukkit.craftbukkit.HlcyFightAreas.load()) return false; // Halcyon - fight areas: a broken fight-areas.yml stops the start
+         // CraftBukkit start
+-        this.server.loadPlugins();
++        if (!waited) this.server.loadPlugins(); // Halcyon
+         this.server.enablePlugins(org.bukkit.plugin.PluginLoadOrder.STARTUP);
+         // CraftBukkit end
+ 
+diff --git a/net/minecraft/server/dedicated/DedicatedServerSettings.java b/net/minecraft/server/dedicated/DedicatedServerSettings.java
+index 24dc68b7a1e15a9561d10ae496ac960351d55d45..02bb5c28284dfb382cf5ec7585260959adf5949a 100644
+--- a/net/minecraft/server/dedicated/DedicatedServerSettings.java
++++ b/net/minecraft/server/dedicated/DedicatedServerSettings.java
+@@ -14,6 +14,11 @@ public class DedicatedServerSettings {
+         // CraftBukkit end
+     }
+ 
++    /** Halcyon - servers in reserve: the proxy has written another port and whitelist */
++    void hlcyReload(joptsimple.OptionSet optionset) {
++        this.properties = DedicatedServerProperties.fromFile(this.source, optionset);
++    }
++
+     public DedicatedServerProperties getProperties() {
+         return this.properties;
+     }
+diff --git a/net/minecraft/server/players/GameProfileCache.java b/net/minecraft/server/players/GameProfileCache.java
+index 066f84df5c31242ab542932f1e243369d0e766e2..0aebd96e798ae00965cdfcb0bdbbf115d5094f1f 100644
+--- a/net/minecraft/server/players/GameProfileCache.java
++++ b/net/minecraft/server/players/GameProfileCache.java
+@@ -65,6 +65,13 @@ public class GameProfileCache {
+         Lists.reverse(this.load()).forEach(this::safeAdd);
+     }
+ 
++    /** Halcyon - servers in reserve: the file of the real folder, only the cache of the waiting server was read so far */
++    public void hlcyReload() {
++        this.profilesByName.clear();
++        this.profilesByUUID.clear();
++        Lists.reverse(this.load()).forEach(this::safeAdd);
++    }
++
+     private void safeAdd(GameProfileCache.GameProfileInfo profile) {
+         try { this.stateLock.lock(); // Paper - Fix GameProfileCache concurrency
+         GameProfile profile1 = profile.getProfile();
