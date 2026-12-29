@@ -1,0 +1,64 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: pandatestus <hendrikrinas14@gmail.com>
+Date: Tue, 29 Dec 2026 21:31:01 +0100
+Subject: [PATCH] Only send takes a single packet in the common listener
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+diff --git a/net/minecraft/server/network/ServerCommonPacketListenerImpl.java b/net/minecraft/server/network/ServerCommonPacketListenerImpl.java
+index 38b8f5d1f014ac9007cf913f119f8787b9c3b53f..8e092bfec9eb5d92c5fbef537a9ee759d166e759 100644
+--- a/net/minecraft/server/network/ServerCommonPacketListenerImpl.java
++++ b/net/minecraft/server/network/ServerCommonPacketListenerImpl.java
+@@ -93,12 +93,7 @@ public abstract class ServerCommonPacketListenerImpl implements ServerCommonPack
+         }
+     }
+ 
+-    // Paper start - ignore queued packets after a kick
+-    @Override
+-    public boolean shouldHandleMessage(final Packet<?> packet) {
+-        return ServerCommonPacketListener.super.shouldHandleMessage(packet) && !this.connection.handleConnectionDisconnectOnNextTick;
+-    }
+-    // Paper end - ignore queued packets after a kick
++    // Halcyon - shouldHandleMessage is in the subclasses: FastBoard takes any public method with one packet of this class as send
+ 
+     @Override
+     public void onPacketError(final Packet packet, final Exception e) throws ReportedException {
+diff --git a/net/minecraft/server/network/ServerConfigurationPacketListenerImpl.java b/net/minecraft/server/network/ServerConfigurationPacketListenerImpl.java
+index fbd786f2610f551e4a3dbeacaa2ab97865d0d280..d29a3237ad21e9b4391b13f29825375e575ecf49 100644
+--- a/net/minecraft/server/network/ServerConfigurationPacketListenerImpl.java
++++ b/net/minecraft/server/network/ServerConfigurationPacketListenerImpl.java
+@@ -14,6 +14,7 @@ import net.minecraft.network.DisconnectionDetails;
+ import net.minecraft.network.RegistryFriendlyByteBuf;
+ import net.minecraft.network.TickablePacketListener;
+ import net.minecraft.network.chat.Component;
++import net.minecraft.network.protocol.Packet;
+ import net.minecraft.network.protocol.PacketUtils;
+ import net.minecraft.network.protocol.common.ClientboundCustomPayloadPacket;
+ import net.minecraft.network.protocol.common.ClientboundServerLinksPacket;
+@@ -99,6 +100,13 @@ public class ServerConfigurationPacketListenerImpl extends ServerCommonPacketLis
+         return this.connection.isConnected();
+     }
+ 
++    // Paper start - ignore queued packets after a kick
++    @Override
++    public boolean shouldHandleMessage(final Packet<?> packet) {
++        return super.shouldHandleMessage(packet) && !this.connection.handleConnectionDisconnectOnNextTick;
++    }
++    // Paper end - ignore queued packets after a kick
++
+     public void startConfiguration() {
+         new io.papermc.paper.event.connection.configuration.PlayerConnectionInitialConfigureEvent(this.paperConnection).callEvent(); // Paper
+         this.send(new ClientboundCustomPayloadPacket(new BrandPayload(this.server.getServerModName())));
+diff --git a/net/minecraft/server/network/ServerGamePacketListenerImpl.java b/net/minecraft/server/network/ServerGamePacketListenerImpl.java
+index 2d999990156475199258dde3eab9ff530e8770ba..e45dd586b87bd8f4b15bd7b65ba2141fa0336161 100644
+--- a/net/minecraft/server/network/ServerGamePacketListenerImpl.java
++++ b/net/minecraft/server/network/ServerGamePacketListenerImpl.java
+@@ -474,7 +474,7 @@ public class ServerGamePacketListenerImpl
+ 
+     @Override
+     public boolean shouldHandleMessage(final Packet<?> packet) {
+-        return super.shouldHandleMessage(packet)
++        return super.shouldHandleMessage(packet) && !this.connection.handleConnectionDisconnectOnNextTick // Paper - ignore queued packets after a kick
+             || this.waitingForSwitchToConfig && this.connection.isConnected() && packet instanceof ServerboundConfigurationAcknowledgedPacket;
+     }
+ 
