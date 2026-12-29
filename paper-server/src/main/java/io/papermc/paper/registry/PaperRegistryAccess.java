@@ -106,6 +106,7 @@ public class PaperRegistryAccess implements RegistryAccess {
     }
 
     public <M> void lockReferenceHolders(final ResourceKey<? extends net.minecraft.core.Registry<M>> resourceKey) {
+        if (org.bukkit.craftbukkit.HlcyPool.rehearsing) return; // Halcyon - servers in reserve
         final RegistryEntry<M, Keyed> entry = PaperRegistries.getEntry(resourceKey);
         if (entry == null || !(entry.meta() instanceof final RegistryEntryMeta.ServerSide<M, Keyed> serverSide) || !serverSide.registryTypeMapper().constructorUsesHolder()) {
             return;
@@ -116,6 +117,7 @@ public class PaperRegistryAccess implements RegistryAccess {
 
     @SuppressWarnings("unchecked") // this method should be called right after any new MappedRegistry instances are created to later be used by the server.
     private <M, B extends Keyed, R extends Registry<B>> void registerRegistry(final net.minecraft.core.Registry<M> registry, final boolean replace) {
+        if (org.bukkit.craftbukkit.HlcyPool.rehearsing) return; // Halcyon - servers in reserve
         final RegistryEntry<M, B> entry = PaperRegistries.getEntry(registry.key());
         if (entry == null) { // skip registries that don't have API entries
             return;
