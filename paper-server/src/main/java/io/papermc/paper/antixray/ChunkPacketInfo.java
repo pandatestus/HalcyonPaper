@@ -51,6 +51,11 @@ public class ChunkPacketInfo<T> {
         buffer[index + 3] = (byte) fluids;
     }
 
+    public boolean hlcyOnlyAir(int chunkSectionIndex) {
+        int index = hlcyCounts[chunkSectionIndex];
+        return buffer[index] == 0 && buffer[index + 1] == 0;
+    }
+
     public byte[] getBuffer() {
         return buffer;
     }
