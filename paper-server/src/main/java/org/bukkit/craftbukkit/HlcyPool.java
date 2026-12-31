@@ -4,6 +4,7 @@ import com.mojang.serialization.Dynamic;
 import com.sun.jna.Function;
 import com.sun.jna.NativeLibrary;
 import com.sun.jna.Platform;
+import io.papermc.paper.configuration.PaperConfigurations;
 import java.io.File;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -21,10 +22,14 @@ import net.minecraft.nbt.NbtOps;
 import net.minecraft.nbt.StringTag;
 import net.minecraft.nbt.Tag;
 import net.minecraft.server.WorldLoader;
+import net.minecraft.server.dedicated.DedicatedServer;
 import net.minecraft.server.packs.repository.ServerPacksSource;
 import net.minecraft.server.packs.resources.CloseableResourceManager;
 import net.minecraft.util.datafix.DataFixers;
 import net.minecraft.util.datafix.fixes.References;
+import net.minecraft.world.flag.FeatureFlags;
+import net.minecraft.world.level.GameRules;
+import net.minecraft.world.level.Level;
 import net.minecraft.world.level.ServerExplosion;
 import net.minecraft.world.level.WorldDataConfiguration;
 import net.minecraft.world.level.block.Block;
@@ -32,6 +37,7 @@ import org.bukkit.Material;
 import org.bukkit.block.data.BlockData;
 import org.bukkit.craftbukkit.block.data.CraftBlockData;
 import org.bukkit.plugin.Plugin;
+import org.spigotmc.SpigotWorldConfig;
 
 /**
  * Halcyon - servers in reserve: started by the proxy with HLCY_POOL, a server waits as soon as everything is loaded that is the same for every
@@ -95,6 +101,10 @@ public final class HlcyPool {
                     stone.getClass().getMethod("toBaseBlock").invoke(stone);
                 } else loadClasses(plugin);
             }
+            // the config of a world, only so that Java has the code ready
+            DedicatedServer minecraft = server.getServer();
+            minecraft.paperConfigurations.createWorldConfig(PaperConfigurations.createWorldContextMap(Path.of("world"), "world", Level.OVERWORLD.location(),
+                new SpigotWorldConfig("world"), minecraft.registryAccess(), new GameRules(FeatureFlags.DEFAULT_FLAGS)));
         } catch (Throwable e) {
             e.printStackTrace();
             exit("the plugins can not be prepared");
@@ -102,7 +112,7 @@ public final class HlcyPool {
         waitForFolder();
     }
 
-    // only loaded, not initialized. Classes for plugins or versions that are not here fail
+    // loaded and verified (getDeclaredMethods does that), not initialized. Classes for plugins or versions that are not here fail
     private static void loadClasses(Plugin plugin) throws Exception {
         ClassLoader loader = plugin.getClass().getClassLoader();
         try (JarFile jar = new JarFile(new File(plugin.getClass().getProtectionDomain().getCodeSource().getLocation().toURI()))) {
@@ -110,7 +120,7 @@ public final class HlcyPool {
                 String name = entry.getName();
                 if (!name.endsWith(".class") || name.startsWith("META-INF/")) continue;
                 try {
-                    Class.forName(name.substring(0, name.length() - 6).replace('/', '.'), false, loader);
+                    Class.forName(name.substring(0, name.length() - 6).replace('/', '.'), false, loader).getDeclaredMethods();
                 } catch (Throwable ignored) {
                 }
             }
@@ -149,8 +159,11 @@ public final class HlcyPool {
 
     private static void warmUp() throws Exception {
         // big tables that do not need a server
-        for (String name : new String[]{"net.minecraft.world.entity.SpawnPlacements", "io.papermc.paper.adventure.AdventureCodecs"}) Class.forName(name);
+        for (String name : new String[]{"net.minecraft.world.entity.SpawnPlacements", "io.papermc.paper.adventure.AdventureCodecs", "net.minecraft.util.profiling.jfr.JvmProfiler"}) Class.forName(name);
         ServerExplosion.hlcyLoad();
+        // for spark and the motd
+        java.lang.management.ManagementFactory.getPlatformMBeanServer();
+        net.kyori.adventure.text.serializer.legacy.LegacyComponentSerializer.legacySection().deserialize("a");
 
         // FAWE and Core turn the text of every block into its state
         for (Block block : BuiltInRegistries.BLOCK) {
