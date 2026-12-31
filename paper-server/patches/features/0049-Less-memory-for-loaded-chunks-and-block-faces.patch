@@ -1,0 +1,59 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: pandatestus <hendrikrinas14@gmail.com>
+Date: Thu, 31 Dec 2026 03:18:00 +0100
+Subject: [PATCH] Less memory for loaded chunks and block faces
+
+The stand-in chunk no longer has 24 empty sections of its own, and equal faces of block states are one object.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+diff --git a/net/minecraft/world/level/block/state/BlockBehaviour.java b/net/minecraft/world/level/block/state/BlockBehaviour.java
+index 03f87d558db5548e18acf25dd4fa1bde4a4b1da2..8b83ed804dac9a9a210b9675f725d5f98c3e8df2 100644
+--- a/net/minecraft/world/level/block/state/BlockBehaviour.java
++++ b/net/minecraft/world/level/block/state/BlockBehaviour.java
+@@ -674,7 +674,7 @@ public abstract class BlockBehaviour implements FeatureElement {
+                 this.occlusionShapesByFace = new VoxelShape[DIRECTIONS.length];
+ 
+                 for (Direction direction : DIRECTIONS) {
+-                    this.occlusionShapesByFace[direction.ordinal()] = this.occlusionShape.getFaceShape(direction);
++                    this.occlusionShapesByFace[direction.ordinal()] = this.occlusionShape.getFaceShape(direction).hlcyShared(); // Halcyon - less memory
+                 }
+             }
+ 
+diff --git a/net/minecraft/world/level/chunk/ImposterProtoChunk.java b/net/minecraft/world/level/chunk/ImposterProtoChunk.java
+index 75499e774a386602241e97b27fb8eea59f294aaf..522bb7afc6b26de2688e97d57a4313be8dd36238 100644
+--- a/net/minecraft/world/level/chunk/ImposterProtoChunk.java
++++ b/net/minecraft/world/level/chunk/ImposterProtoChunk.java
+@@ -32,7 +32,7 @@ public class ImposterProtoChunk extends ProtoChunk implements ca.spottedleaf.moo
+     private final boolean allowWrites;
+ 
+     public ImposterProtoChunk(final LevelChunk wrapped, final boolean allowWrites) {
+-        super(wrapped.getPos(), UpgradeData.EMPTY, wrapped.levelHeightAccessor, wrapped.getLevel().palettedContainerFactory(), wrapped.getBlendingData());
++        super(wrapped.getPos(), UpgradeData.EMPTY, wrapped.getSections(), new net.minecraft.world.ticks.ProtoChunkTicks<>(), new net.minecraft.world.ticks.ProtoChunkTicks<>(), /* Halcyon - less memory: no 24 empty sections nobody reads */ wrapped.levelHeightAccessor, wrapped.getLevel().palettedContainerFactory(), wrapped.getBlendingData());
+         this.wrapped = wrapped;
+         this.allowWrites = allowWrites;
+     }
+diff --git a/net/minecraft/world/phys/shapes/VoxelShape.java b/net/minecraft/world/phys/shapes/VoxelShape.java
+index 0d999f44b32a325120694980c700effba6f0ade8..25acd625bbd3724de4df98a760c2321daf17c980 100644
+--- a/net/minecraft/world/phys/shapes/VoxelShape.java
++++ b/net/minecraft/world/phys/shapes/VoxelShape.java
+@@ -136,6 +136,19 @@ public abstract class VoxelShape implements ca.spottedleaf.moonrise.patches.coll
+ 
+     private VoxelShape[] faceShapeClampedCache;
+ 
++    // Halcyon start - less memory: equal faces of block states are one object
++    private static final java.util.Map<List<Object>, VoxelShape> HLCY_FACES = new java.util.concurrent.ConcurrentHashMap<>();
++
++    public final VoxelShape hlcyShared() {
++        if (this.getClass() != ArrayVoxelShape.class) return this;
++        final ca.spottedleaf.moonrise.patches.collisions.shape.CachedShapeData data = this.cachedShapeData;
++        final VoxelShape same = HLCY_FACES.putIfAbsent(List.of(this.offsetX, this.offsetY, this.offsetZ,
++            it.unimi.dsi.fastutil.doubles.DoubleArrayList.wrap(this.rootCoordinatesX), it.unimi.dsi.fastutil.doubles.DoubleArrayList.wrap(this.rootCoordinatesY),
++            it.unimi.dsi.fastutil.doubles.DoubleArrayList.wrap(this.rootCoordinatesZ), it.unimi.dsi.fastutil.longs.LongArrayList.wrap(data.voxelSet())), this);
++        return same == null ? this : same;
++    }
++    // Halcyon end - less memory
++
+     // Halcyon start - less memory: nearly all of the faces are never needed again, those that are come back on demand
+     public final void hlcyDropFaces() {
+         this.faces = null;

@@ -5,9 +5,14 @@ import java.util.Arrays;
 
 public final class ShortList {
 
-    private final Short2ShortOpenHashMap map = new Short2ShortOpenHashMap(0);
-    {
-        this.map.defaultReturnValue(Short.MIN_VALUE);
+    private Short2ShortOpenHashMap map; // Halcyon - less memory: null until the first value, most sections never have one
+
+    private Short2ShortOpenHashMap map() {
+        if (this.map == null) {
+            this.map = new Short2ShortOpenHashMap(0);
+            this.map.defaultReturnValue(Short.MIN_VALUE);
+        }
+        return this.map;
     }
 
     private static final short[] EMPTY_LIST = new short[0];
@@ -31,12 +36,12 @@ public final class ShortList {
         if (byIndex.length < len) {
             this.byIndex = Arrays.copyOf(byIndex, len);
         }
-        this.map.ensureCapacity(len);
+        this.map().ensureCapacity(len);
     }
 
     public boolean add(final short value) {
         final int count = (int)this.count;
-        final short currIndex = this.map.putIfAbsent(value, (short)count);
+        final short currIndex = this.map().putIfAbsent(value, (short)count);
 
         if (currIndex != Short.MIN_VALUE) {
             return false; // already in this list
@@ -56,6 +61,7 @@ public final class ShortList {
     }
 
     public boolean remove(final short value) {
+        if (this.map == null) return false;
         final short index = this.map.remove(value);
         if (index == Short.MIN_VALUE) {
             return false;
@@ -76,6 +82,6 @@ public final class ShortList {
 
     public void clear() {
         this.count = (short)0;
-        this.map.clear();
+        if (this.map != null) this.map.clear();
     }
 }
