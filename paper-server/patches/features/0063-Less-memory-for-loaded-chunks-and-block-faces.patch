@@ -1,0 +1,58 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: pandatestus <hendrikrinas14@gmail.com>
+Date: Thu, 31 Dec 2026 03:17:57 +0100
+Subject: [PATCH] Less memory for loaded chunks and block faces
+
+The stand-in chunk no longer has 24 empty sections of its own, and equal faces of block states are one object.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+diff --git a/net/minecraft/world/level/block/state/BlockBehaviour.java b/net/minecraft/world/level/block/state/BlockBehaviour.java
+index b89f14d9965bf654329957cade6d55fc1bbaea87..71e5cbfa63f3b3b748db2cebe00c645c1b3f3e48 100644
+--- a/net/minecraft/world/level/block/state/BlockBehaviour.java
++++ b/net/minecraft/world/level/block/state/BlockBehaviour.java
+@@ -630,7 +630,7 @@ public abstract class BlockBehaviour implements FeatureElement {
+                 this.occlusionShapesByFace = new VoxelShape[DIRECTIONS.length];
+ 
+                 for (Direction direction : DIRECTIONS) {
+-                    this.occlusionShapesByFace[direction.ordinal()] = this.occlusionShape.getFaceShape(direction);
++                    this.occlusionShapesByFace[direction.ordinal()] = this.occlusionShape.getFaceShape(direction).hlcyShared(); // Halcyon - less memory
+                 }
+             }
+ 
+diff --git a/net/minecraft/world/level/chunk/ImposterProtoChunk.java b/net/minecraft/world/level/chunk/ImposterProtoChunk.java
+index d1331b580b3d27c77244b22a4ad15e719f686c8f..b5b4e6715b520490be70156bc2eab3fa1a7760d0 100644
+--- a/net/minecraft/world/level/chunk/ImposterProtoChunk.java
++++ b/net/minecraft/world/level/chunk/ImposterProtoChunk.java
+@@ -38,6 +38,7 @@ public class ImposterProtoChunk extends ProtoChunk implements ca.spottedleaf.moo
+         super(
+             wrapped.getPos(),
+             UpgradeData.EMPTY,
++            wrapped.getSections(), new net.minecraft.world.ticks.ProtoChunkTicks<>(), new net.minecraft.world.ticks.ProtoChunkTicks<>(), // Halcyon - less memory: no 24 empty sections nobody reads
+             wrapped.levelHeightAccessor,
+             wrapped.getLevel().registryAccess().lookupOrThrow(Registries.BIOME),
+             wrapped.getBlendingData()
+diff --git a/net/minecraft/world/phys/shapes/VoxelShape.java b/net/minecraft/world/phys/shapes/VoxelShape.java
+index 45587f21822f0c886d2814c6e9f0a0b7c54a34b5..3397df60b3b0c11da70a0c56643919510c23cfb7 100644
+--- a/net/minecraft/world/phys/shapes/VoxelShape.java
++++ b/net/minecraft/world/phys/shapes/VoxelShape.java
+@@ -135,6 +135,19 @@ public abstract class VoxelShape implements ca.spottedleaf.moonrise.patches.coll
+ 
+     private VoxelShape[] faceShapeClampedCache;
+ 
++    // Halcyon start - less memory: equal faces of block states are one object
++    private static final java.util.Map<List<Object>, VoxelShape> HLCY_FACES = new java.util.concurrent.ConcurrentHashMap<>();
++
++    public final VoxelShape hlcyShared() {
++        if (this.getClass() != ArrayVoxelShape.class) return this;
++        final ca.spottedleaf.moonrise.patches.collisions.shape.CachedShapeData data = this.cachedShapeData;
++        final VoxelShape same = HLCY_FACES.putIfAbsent(List.of(this.offsetX, this.offsetY, this.offsetZ,
++            it.unimi.dsi.fastutil.doubles.DoubleArrayList.wrap(this.rootCoordinatesX), it.unimi.dsi.fastutil.doubles.DoubleArrayList.wrap(this.rootCoordinatesY),
++            it.unimi.dsi.fastutil.doubles.DoubleArrayList.wrap(this.rootCoordinatesZ), it.unimi.dsi.fastutil.longs.LongArrayList.wrap(data.voxelSet())), this);
++        return same == null ? this : same;
++    }
++    // Halcyon end - less memory
++
+     // Halcyon start - less memory: nearly all of the faces are never needed again, those that are come back on demand
+     public final void hlcyDropFaces() {
+         this.faces = null;
