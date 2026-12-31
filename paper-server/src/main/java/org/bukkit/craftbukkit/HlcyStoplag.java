@@ -34,6 +34,18 @@ public final class HlcyStoplag {
         return true;
     }
 
+    // The same for any block of the box or so many blocks around it
+    public static boolean nobodyIn(HandlerList handlers, BoundingBox area, int margin) {
+        RegisteredListener[] all = handlers.getRegisteredListeners();
+        if (all.length == 0) return true;
+        Active stoplag = active;
+        if (all.length > 1 || all[0].getListener() != stoplag.listener) return false;
+        for (BoundingBox box : stoplag.boxes) {
+            if (box.intersects(area.inflatedBy(margin))) return false;
+        }
+        return true;
+    }
+
     // The listeners to ask about the block there, only for events the stoplag judges by their block
     public static RegisteredListener[] listeners(HandlerList handlers, int x, int y, int z) {
         RegisteredListener[] all = handlers.getRegisteredListeners();

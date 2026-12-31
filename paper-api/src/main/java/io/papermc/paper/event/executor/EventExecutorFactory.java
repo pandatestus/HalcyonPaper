@@ -9,7 +9,9 @@ import java.lang.invoke.MethodType;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
+import java.util.concurrent.ConcurrentHashMap;
 import org.bukkit.event.Event;
 import org.bukkit.event.Listener;
 import org.bukkit.plugin.EventExecutor;
@@ -27,6 +29,14 @@ public final class EventExecutorFactory {
         }
     }
 
+    // Halcyon - faster start: one class per method and not per registration, every plot registers the same listeners. ClassValue: gone with the plugin
+    private static final ClassValue<Map<Method, EventExecutor>> HLCY_EXECUTORS = new ClassValue<>() {
+        @Override
+        protected Map<Method, EventExecutor> computeValue(final Class<?> type) {
+            return new ConcurrentHashMap<>();
+        }
+    };
+
     private EventExecutorFactory() {
 
     }
@@ -40,6 +50,10 @@ public final class EventExecutorFactory {
      * @throws AssertionError if the hidden class cannot be defined or instantiated
      */
     public static EventExecutor create(final Method method, final Class<? extends Event> eventClass) {
+        return HLCY_EXECUTORS.get(method.getDeclaringClass()).computeIfAbsent(method, m -> hlcyCreate(m, eventClass)); // Halcyon - faster start
+    }
+
+    private static EventExecutor hlcyCreate(final Method method, final Class<? extends Event> eventClass) { // Halcyon - faster start
         final List<?> classData = List.of(method, eventClass);
         try {
             final MethodHandles.Lookup newClass = MethodHandles.lookup().defineHiddenClassWithClassData(TEMPLATE_CLASS_BYTES, classData, true);
