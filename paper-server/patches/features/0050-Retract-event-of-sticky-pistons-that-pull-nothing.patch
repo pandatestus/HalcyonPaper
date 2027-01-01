@@ -1,0 +1,40 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: pandatestus <hendrikrinas14@gmail.com>
+Date: Fri, 1 Jan 2027 22:41:37 +0100
+Subject: [PATCH] Retract event of sticky pistons that pull nothing
+
+Cancelling it is ignored: the piston already moves in and only its head would stay behind in the air.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+diff --git a/net/minecraft/server/level/AreaEngine.java b/net/minecraft/server/level/AreaEngine.java
+index aa8ab1436432bd425b1aac86c299fb421b2f86cf..2db7c49f80d702227efee1fd93d2dfba945ca8e7 100644
+--- a/net/minecraft/server/level/AreaEngine.java
++++ b/net/minecraft/server/level/AreaEngine.java
+@@ -2059,8 +2059,9 @@ public final class AreaEngine {
+                     }
+                 }
+                 if (!finished) {
+-                    if (kind == 1 && (f & ANY_AIR) != 0 && this.retract && this.asks(BlockPistonRetractEvent.getHandlerList(), c) && !new BlockPistonRetractEvent(CraftBlock.at(this.level, pos),
+-                        java.util.Collections.emptyList(), CraftBlock.notchToBlockFace(DIRECTIONS[facing])).callEvent()) return false;
++                    // Cancelling is ignored: the piston already moves in, only its head would stay behind in the air
++                    if (kind == 1 && (f & ANY_AIR) != 0 && this.retract && this.asks(BlockPistonRetractEvent.getHandlerList(), c)) new BlockPistonRetractEvent(CraftBlock.at(this.level, pos),
++                        java.util.Collections.emptyList(), CraftBlock.notchToBlockFace(DIRECTIONS[facing])).callEvent();
+                     if (kind == 1 && (f & ANY_AIR) == 0 && this.isPushable(n, facing ^ 1, false, facing)
+                         && ((f & (PUSH_DESTROY | PUSH_ONLY)) == 0)) this.move(c, id, facing, true, false, pos);
+                     else this.removeBlock(front);
+diff --git a/net/minecraft/world/level/block/piston/PistonBaseBlock.java b/net/minecraft/world/level/block/piston/PistonBaseBlock.java
+index 92afbd653c6aaff973110d24357f68140e75d418..ca4b3b9169cd0d64a0d85beec8ef396a315aed66 100644
+--- a/net/minecraft/world/level/block/piston/PistonBaseBlock.java
++++ b/net/minecraft/world/level/block/piston/PistonBaseBlock.java
+@@ -212,9 +212,7 @@ public class PistonBaseBlock extends DirectionalBlock {
+                             && !movingState.is(Blocks.STICKY_PISTON)) {
+                         // Paper start - Fix sticky pistons and BlockPistonRetractEvent; fire BlockPistonRetractEvent for sticky pistons retracting nothing (air)
+                         if (b0 == TRIGGER_CONTRACT && movingState.isAir()) {
+-                            if (!new org.bukkit.event.block.BlockPistonRetractEvent(org.bukkit.craftbukkit.block.CraftBlock.at(level, pos), java.util.Collections.emptyList(), org.bukkit.craftbukkit.block.CraftBlock.notchToBlockFace(direction)).callEvent()) {
+-                                return false;
+-                            }
++                            new org.bukkit.event.block.BlockPistonRetractEvent(org.bukkit.craftbukkit.block.CraftBlock.at(level, pos), java.util.Collections.emptyList(), org.bukkit.craftbukkit.block.CraftBlock.notchToBlockFace(direction)).callEvent(); // Halcyon - cancelling is ignored: the piston already moves in, only its head would stay behind in the air
+                         }
+                         // Paper end - Fix sticky pistons and BlockPistonRetractEvent
+                         level.removeBlock(pos.relative(direction), false);
